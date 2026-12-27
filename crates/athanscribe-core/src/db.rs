@@ -306,6 +306,27 @@ impl Database {
         Ok(deleted as u32)
     }
 
+    /// Clear `audio_path` for chunks of `job_id` whose stored path points into
+    /// `dir`, leaving spans and rows intact (used once a job work directory has
+    /// been removed).
+    pub fn clear_chunk_audio_paths_in(&self, job_id: &str, dir: &Path) -> Result<u32> {
+        let mut cleared = 0u32;
+        for chunk in self.list_chunks(job_id)? {
+            let Some(path) = chunk.audio_path.as_deref() else {
+                continue;
+            };
+            if !Path::new(path).starts_with(dir) {
+                continue;
+            }
+            let updated = self.conn.execute(
+                "UPDATE chunks SET audio_path = NULL WHERE id = ?1",
+                params![chunk.id],
+            )?;
+            cleared += updated as u32;
+        }
+        Ok(cleared)
+    }
+
     /// List a job's chunks ordered by chunk index.
     pub fn list_chunks(&self, job_id: &str) -> Result<Vec<AudioChunk>> {
         let mut stmt = self.conn.prepare(

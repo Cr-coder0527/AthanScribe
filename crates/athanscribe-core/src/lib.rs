@@ -53,7 +53,8 @@ pub use myanmar::{
     unicode_to_zawgyi, zawgyi_to_unicode,
 };
 pub use pipeline::{
-    PipelineConfig, PipelineOutcome, PipelineStage, ProgressEvent, ProgressSink, run_pipeline,
+    PipelineConfig, PipelineOutcome, PipelineStage, ProgressEvent, ProgressSink,
+    cleanup_job_work_dir, cleanup_orphaned_job_dirs, remove_work_dir, run_pipeline,
 };
 
 /// Returns the version of the `athanscribe-core` crate.

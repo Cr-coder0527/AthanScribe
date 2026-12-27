@@ -7,11 +7,12 @@ use athanscribe_core::{
     ExportMetadata, ExportOptions, JobStatus, MockTranscriber, ModelBackend, ModelMetadata,
     ModelSourceKind, OnnxCtcTranscriber, PipelineConfig, PipelineStage, ProgressEvent, ProgressSink,
     PythonSidecarTranscriber, RunStatus, Transcriber, TranscriptSegment, TranscriptionJob,
-    TranscriptionRun, convert_text, detect_encoding, directory_size_bytes, download_and_install,
+    TranscriptionRun, cleanup_job_work_dir, convert_text, detect_encoding, directory_size_bytes,
+    download_and_install,
     export_to_file, find_model, model_install_dir, now_ms, parse_extra_args, probe_audio,
     register_custom_model as register_custom_model_core,
-    remove_custom_model as remove_custom_model_core, run_pipeline, uninstall_catalog_model,
-    verify_installed_model,
+    remove_custom_model as remove_custom_model_core, remove_work_dir, run_pipeline,
+    uninstall_catalog_model, verify_installed_model,
 };
 use serde::Serialize;
 
@@ -298,6 +299,7 @@ async fn run_job_task(
         Ok(db) => db,
         Err(err) => {
             emit_failed(&job_id, &run_id, err.to_string());
+            remove_work_dir(&work_dir);
             return;
         }
     };
@@ -310,6 +312,7 @@ async fn run_job_task(
             let message = err.to_string();
             let _ = db.update_run_status(&run_id, RunStatus::Failed, Some(&message));
             let _ = db.update_job_status(&job_id, JobStatus::Failed, Some(&message));
+            cleanup_job_work_dir(&db, &job_id, &work_dir);
             emit_failed(&job_id, &run_id, message);
             return;
         }
@@ -330,7 +333,10 @@ async fn run_job_task(
     });
 
     // Status transitions (Completed / Failed / Cancelled) are persisted by
-    // `run_pipeline` itself and surfaced through the progress sink.
+    // `run_pipeline` itself and surfaced through the progress sink; it also
+    // removes the work directory. Cleaning up again here covers an early
+    // error before `run_pipeline` reaches a status transition, and is a no-op
+    // once the directory is gone.
     let _ = run_pipeline(
         &db,
         &job_id,
@@ -343,6 +349,7 @@ async fn run_job_task(
         &sink,
     )
     .await;
+    cleanup_job_work_dir(&db, &job_id, &work_dir);
 }
 
 #[tauri::command]

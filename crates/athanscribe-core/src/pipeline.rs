@@ -187,14 +187,73 @@ fn emit(
     progress.emit(ProgressEvent::new(stage, current_chunk, total_chunks, percent));
 }
 
+/// Best-effort removal of a job work directory; a missing directory is fine
+/// and failures are only logged.
+pub fn remove_work_dir(work_dir: &Path) {
+    match std::fs::remove_dir_all(work_dir) {
+        Ok(()) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => eprintln!(
+            "athanscribe: failed to remove job work dir {}: {err}",
+            work_dir.display()
+        ),
+    }
+}
+
+/// Best-effort cleanup of a finished job's work directory: clears stored
+/// chunk `audio_path` values pointing into `work_dir`, then removes it.
+///
+/// Errors are logged and never propagated, so cleanup cannot change a job's
+/// status or error result.
+pub fn cleanup_job_work_dir(db: &Database, job_id: &str, work_dir: &Path) {
+    if let Err(err) = db.clear_chunk_audio_paths_in(job_id, work_dir) {
+        eprintln!("athanscribe: failed to clear chunk audio paths for job `{job_id}`: {err}");
+    }
+    remove_work_dir(work_dir);
+}
+
+/// Remove stale per-job work directories under `jobs_dir` left behind by
+/// earlier runs. Directories that cannot be removed are logged and left in
+/// place, non-directory entries are untouched, and a missing `jobs_dir` is
+/// harmless. Returns how many directories were removed.
+pub fn cleanup_orphaned_job_dirs(jobs_dir: &Path) -> usize {
+    let entries = match std::fs::read_dir(jobs_dir) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return 0,
+        Err(err) => {
+            eprintln!(
+                "athanscribe: failed to read jobs dir {}: {err}",
+                jobs_dir.display()
+            );
+            return 0;
+        }
+    };
+    let mut removed = 0;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
+        match std::fs::remove_dir_all(&path) {
+            Ok(()) => removed += 1,
+            Err(err) => eprintln!(
+                "athanscribe: failed to remove stale job dir {}: {err}",
+                path.display()
+            ),
+        }
+    }
+    removed
+}
+
 /// Run the full pipeline for `job_id`/`run_id` and return the persisted
 /// transcript.
 ///
 /// `JobStatus`/`RunStatus` are always updated: on success both end
 /// `Completed`; on error both end `Failed` with the error message; on
-/// cancellation both end `Cancelled`. Anything written to `work_dir`
-/// (normalized WAV and chunk files) is left there; pass a [`crate::audio::TempWorkDir`]
-/// to clean it up automatically.
+/// cancellation both end `Cancelled`. Once a terminal state is persisted the
+/// job's `work_dir` (normalized WAV and chunk files) is removed best-effort
+/// and any chunk `audio_path` inside it is cleared; cleanup failures never
+/// change the job status or returned error.
 pub async fn run_pipeline(
     db: &Database,
     job_id: &str,
@@ -227,8 +286,11 @@ pub async fn run_pipeline(
 
     match result {
         Ok(mut outcome) => {
-            db.update_run_status(run_id, RunStatus::Completed, None)?;
-            db.update_job_status(job_id, JobStatus::Completed, None)?;
+            let persisted = db
+                .update_run_status(run_id, RunStatus::Completed, None)
+                .and_then(|_| db.update_job_status(job_id, JobStatus::Completed, None));
+            cleanup_job_work_dir(db, job_id, work_dir);
+            persisted?;
             progress.emit(ProgressEvent::new(
                 PipelineStage::Completed,
                 ctx.completed_chunks,
@@ -251,6 +313,7 @@ pub async fn run_pipeline(
             let message = error.to_string();
             let _ = db.update_run_status(run_id, run_status, Some(&message));
             let _ = db.update_job_status(job_id, job_status, Some(&message));
+            cleanup_job_work_dir(db, job_id, work_dir);
             progress.emit(
                 ProgressEvent::new(
                     stage,
@@ -761,6 +824,154 @@ mod tests {
         assert_eq!(db.get_job(&job.id).expect("job").status, JobStatus::Failed);
         assert_eq!(db.get_run(&run.id).expect("run").status, RunStatus::Failed);
         assert_eq!(mock.calls(), 0);
+    }
+
+    #[tokio::test]
+    async fn pipeline_removes_work_dir_and_clears_chunk_paths_after_success() {
+        if !ffmpeg_available() {
+            eprintln!("skipping: ffmpeg/ffprobe not installed");
+            return;
+        }
+        let (work, chunk_config) = pipeline_fixture();
+        let source = work.path().join("source.wav");
+        let db = Database::open_in_memory().expect("db");
+        let job = db.create_job(source.to_string_lossy().as_ref()).expect("job");
+        let run = db.create_run(&job.id, None).expect("run");
+        let work_dir = work.path().join("run-work");
+
+        let mock = MockTranscriber::new();
+        let config = PipelineConfig::new("my").with_chunk_config(chunk_config);
+        let outcome = run_pipeline(
+            &db,
+            &job.id,
+            &run.id,
+            &source,
+            &mock,
+            &config,
+            &work_dir,
+            None,
+            &ProgressSink::new(),
+        )
+        .await
+        .expect("pipeline");
+
+        assert_eq!(outcome.job_status, JobStatus::Completed);
+        assert!(!work_dir.exists(), "work dir must be removed after completion");
+        // The source audio, job rows and transcript stay usable.
+        assert!(source.is_file());
+        assert_eq!(db.get_job(&job.id).expect("job").status, JobStatus::Completed);
+        let chunks = db.list_chunks(&job.id).expect("chunks");
+        assert_eq!(chunks.len(), 3);
+        assert!(chunks.iter().all(|chunk| chunk.audio_path.is_none()));
+        assert_eq!(db.list_segments(&run.id).expect("segments").len(), 3);
+    }
+
+    #[tokio::test]
+    async fn pipeline_removes_work_dir_after_failure() {
+        if !ffmpeg_available() {
+            eprintln!("skipping: ffmpeg/ffprobe not installed");
+            return;
+        }
+        let (work, chunk_config) = pipeline_fixture();
+        let source = work.path().join("source.wav");
+        let db = Database::open_in_memory().expect("db");
+        let job = db.create_job(source.to_string_lossy().as_ref()).expect("job");
+        let run = db.create_run(&job.id, None).expect("run");
+        let work_dir = work.path().join("run-work");
+
+        let mock = MockTranscriber::new().failing_on_chunk(1);
+        let config = PipelineConfig::new("my").with_chunk_config(chunk_config);
+        let err = run_pipeline(
+            &db,
+            &job.id,
+            &run.id,
+            &source,
+            &mock,
+            &config,
+            &work_dir,
+            None,
+            &ProgressSink::new(),
+        )
+        .await
+        .expect_err("must fail");
+
+        assert!(matches!(err, CoreError::Asr(_)));
+        assert!(!work_dir.exists(), "work dir must be removed after failure");
+        assert_eq!(db.get_job(&job.id).expect("job").status, JobStatus::Failed);
+        assert_eq!(db.get_run(&run.id).expect("run").status, RunStatus::Failed);
+        assert!(db.get_job(&job.id).expect("job").error.is_some());
+    }
+
+    #[tokio::test]
+    async fn pipeline_removes_work_dir_after_cancellation() {
+        if !ffmpeg_available() {
+            eprintln!("skipping: ffmpeg/ffprobe not installed");
+            return;
+        }
+        let (work, chunk_config) = pipeline_fixture();
+        let source = work.path().join("source.wav");
+        let db = Database::open_in_memory().expect("db");
+        let job = db.create_job(source.to_string_lossy().as_ref()).expect("job");
+        let run = db.create_run(&job.id, None).expect("run");
+        let work_dir = work.path().join("run-work");
+
+        let token = CancelToken::new();
+        let mock = MockTranscriber::new()
+            .with_cancel_token(token.clone())
+            .cancelling_on_chunk(1);
+        let config = PipelineConfig::new("my").with_chunk_config(chunk_config);
+        let err = run_pipeline(
+            &db,
+            &job.id,
+            &run.id,
+            &source,
+            &mock,
+            &config,
+            &work_dir,
+            Some(&token),
+            &ProgressSink::new(),
+        )
+        .await
+        .expect_err("must cancel");
+
+        assert!(matches!(err, CoreError::Cancelled));
+        assert!(
+            !work_dir.exists(),
+            "work dir must be removed after cancellation"
+        );
+        assert_eq!(db.get_job(&job.id).expect("job").status, JobStatus::Cancelled);
+        assert_eq!(db.get_run(&run.id).expect("run").status, RunStatus::Cancelled);
+    }
+
+    #[test]
+    fn cleanup_job_work_dir_tolerates_missing_directory() {
+        let db = Database::open_in_memory().expect("db");
+        let job = db.create_job("/audio/missing.wav").expect("job");
+        let work = TempWorkDir::new("athanscribe-cleanup-missing").expect("temp dir");
+        let missing = work.path().join("does-not-exist");
+
+        cleanup_job_work_dir(&db, &job.id, &missing);
+        assert!(!missing.exists());
+    }
+
+    #[test]
+    fn cleanup_orphaned_job_dirs_removes_stale_directories() {
+        let work = TempWorkDir::new("athanscribe-orphans").expect("temp dir");
+        let jobs = work.path().join("jobs");
+        std::fs::create_dir_all(jobs.join("old-job")).expect("dir");
+        std::fs::write(jobs.join("old-job").join("normalized.wav"), b"x").expect("write");
+        std::fs::create_dir_all(jobs.join("another-job")).expect("dir");
+        std::fs::write(jobs.join("notes.txt"), b"keep").expect("write");
+
+        let removed = cleanup_orphaned_job_dirs(&jobs);
+        assert_eq!(removed, 2);
+        assert!(!jobs.join("old-job").exists());
+        assert!(!jobs.join("another-job").exists());
+        assert!(jobs.join("notes.txt").is_file());
+        assert!(jobs.is_dir());
+
+        // Missing jobs directory is harmless.
+        assert_eq!(cleanup_orphaned_job_dirs(&jobs.join("absent")), 0);
     }
 
     #[tokio::test]

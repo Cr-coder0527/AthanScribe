@@ -2,7 +2,9 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
-use athanscribe_core::{CancelToken, CoreError, Database, SIDECAR_SCRIPT, register_catalog};
+use athanscribe_core::{
+    CancelToken, CoreError, Database, SIDECAR_SCRIPT, cleanup_orphaned_job_dirs, register_catalog,
+};
 
 type CancelMap = Arc<Mutex<HashMap<String, CancelToken>>>;
 
@@ -168,6 +170,12 @@ impl AppState {
         let jobs_dir = app_data_dir.join("jobs");
         std::fs::create_dir_all(&models_dir)?;
         std::fs::create_dir_all(&jobs_dir)?;
+        // No job is live yet, so any per-job work directory left in `jobs/`
+        // belongs to an earlier run and can be removed.
+        let stale = cleanup_orphaned_job_dirs(&jobs_dir);
+        if stale > 0 {
+            eprintln!("athanscribe: removed {stale} stale job work dir(s)");
+        }
 
         // Ship the reference sidecar script with the app data directory so
         // installed models can run through python3 without extra setup.
@@ -313,5 +321,20 @@ mod tests {
 
         // After release, jobs can start again.
         let _job_again = ops.acquire_job("model-a").expect("job after release");
+    }
+
+    #[test]
+    fn initialize_removes_stale_job_work_dirs() {
+        let work = athanscribe_core::TempWorkDir::new("athanscribe-state-init").expect("temp dir");
+        let app_data = work.path().to_path_buf();
+        let stale = app_data.join("jobs").join("stale-job");
+        std::fs::create_dir_all(&stale).expect("stale job dir");
+        std::fs::write(stale.join("normalized.wav"), b"x").expect("write");
+
+        let state = AppState::initialize(app_data).expect("initialize");
+
+        assert!(!state.jobs_dir.join("stale-job").exists());
+        assert!(state.jobs_dir.is_dir());
+        assert!(state.db_path.is_file());
     }
 }
