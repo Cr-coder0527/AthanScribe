@@ -4,10 +4,11 @@ use std::path::{Path, PathBuf};
 
 use athanscribe_core::{
     AudioProbe, CoreError, Database, DownloadProgress, Encoding, ExportFormat, ExportMetadata,
-    ExportOptions, MockTranscriber, ModelMetadata, PipelineConfig, PipelineStage, ProgressEvent,
-    ProgressSink, TranscriptSegment, TranscriptionJob, TranscriptionRun, convert_text,
-    detect_encoding, download_and_install, export_to_file, find_model, now_ms, probe_audio,
-    run_pipeline,
+    ExportOptions, JobStatus, MockTranscriber, ModelMetadata, PipelineConfig, PipelineStage,
+    ProgressEvent, ProgressSink, PythonSidecarTranscriber, RunStatus, Transcriber,
+    TranscriptSegment, TranscriptionJob, TranscriptionRun, convert_text, detect_encoding,
+    download_and_install, export_to_file, find_model, now_ms, probe_audio, run_pipeline,
+    verify_installed_model,
 };
 use serde::Serialize;
 
@@ -115,6 +116,7 @@ pub fn create_and_start_job(
     let token = state.register_job_cancel(&job.id);
     let db_path = state.db_path.clone();
     let cancels = std::sync::Arc::clone(&state.job_cancels);
+    let sidecar_script = state.sidecar_script.clone();
     let job_id = job.id.clone();
     let run_id = run.id.clone();
 
@@ -125,7 +127,9 @@ pub fn create_and_start_job(
             job_id.clone(),
             run_id,
             source_path,
+            model_id,
             work_dir,
+            sidecar_script,
             token,
         )
         .await;
@@ -137,40 +141,105 @@ pub fn create_and_start_job(
     Ok(job)
 }
 
+/// Pick the transcriber for a job: `None` uses the offline `MockTranscriber`,
+/// an installed catalog model id routes to the Python sidecar adapter with
+/// availability, presence and checksum checks.
+async fn build_transcriber(
+    db: &Database,
+    model_id: Option<&str>,
+    sidecar_script: &Path,
+) -> Result<Box<dyn Transcriber>, CoreError> {
+    let Some(model_id) = model_id else {
+        return Ok(Box::new(MockTranscriber::new()));
+    };
+
+    let model = db.get_model(model_id).map_err(|_| {
+        CoreError::Model(format!(
+            "unknown model `{model_id}`; refresh the Models tab to re-register the catalog"
+        ))
+    })?;
+    verify_installed_model(&model).await?;
+    let model_path = model.path.clone().ok_or_else(|| {
+        CoreError::Model(format!(
+            "model `{}` has no local path recorded; re-download it from the Models tab",
+            model.name
+        ))
+    })?;
+
+    let program = std::env::var("ATHANSCRIBE_PYTHON")
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+        .unwrap_or_else(|| "python3".to_string());
+    let script = std::env::var("ATHANSCRIBE_SIDECAR_SCRIPT")
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| sidecar_script.to_path_buf());
+    let backend = model
+        .backend
+        .map(|backend| backend.as_str())
+        .unwrap_or("seamless");
+
+    let transcriber = PythonSidecarTranscriber::new(program, script)
+        .with_model_path(PathBuf::from(model_path))
+        .with_arg("--backend")
+        .with_arg(backend);
+    transcriber.check_available().await?;
+    Ok(Box::new(transcriber))
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn run_job_task(
     app: tauri::AppHandle,
     db_path: PathBuf,
     job_id: String,
     run_id: String,
     source_path: String,
+    model_id: Option<String>,
     work_dir: PathBuf,
+    sidecar_script: PathBuf,
     token: athanscribe_core::CancelToken,
 ) {
     use tauri::Emitter;
 
+    let emit_failed = |job_id: &str, run_id: &str, message: String| {
+        let _ = app.emit(
+            EVENT_JOB_PROGRESS,
+            JobProgressPayload {
+                job_id: job_id.to_string(),
+                run_id: run_id.to_string(),
+                event: ProgressEvent {
+                    stage: PipelineStage::Failed,
+                    current_chunk: 0,
+                    total_chunks: 0,
+                    percent: 0,
+                    message: Some(message),
+                },
+            },
+        );
+    };
+
     let db = match Database::open(&db_path) {
         Ok(db) => db,
         Err(err) => {
-            let _ = app.emit(
-                EVENT_JOB_PROGRESS,
-                JobProgressPayload {
-                    job_id,
-                    run_id,
-                    event: ProgressEvent {
-                        stage: PipelineStage::Failed,
-                        current_chunk: 0,
-                        total_chunks: 0,
-                        percent: 0,
-                        message: Some(err.to_string()),
-                    },
-                },
-            );
+            emit_failed(&job_id, &run_id, err.to_string());
             return;
         }
     };
 
-    // MockTranscriber is used until real model inference is wired up.
-    let transcriber = MockTranscriber::new();
+    // Install/checksum/runtime checks happen before any audio is touched so
+    // the user gets an actionable message immediately.
+    let transcriber = match build_transcriber(&db, model_id.as_deref(), &sidecar_script).await {
+        Ok(transcriber) => transcriber,
+        Err(err) => {
+            let message = err.to_string();
+            let _ = db.update_run_status(&run_id, RunStatus::Failed, Some(&message));
+            let _ = db.update_job_status(&job_id, JobStatus::Failed, Some(&message));
+            emit_failed(&job_id, &run_id, message);
+            return;
+        }
+    };
+
     let config = PipelineConfig::new("my");
 
     let app_for_sink = app.clone();
@@ -192,7 +261,7 @@ async fn run_job_task(
         &job_id,
         &run_id,
         Path::new(&source_path),
-        &transcriber,
+        transcriber.as_ref(),
         &config,
         &work_dir,
         Some(&token),

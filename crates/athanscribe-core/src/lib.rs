@@ -15,7 +15,8 @@ pub mod pipeline;
 
 pub use asr::{
     ChunkTranscription, LocalModelRunner, MOCK_SAMPLE_TEXTS, MockTranscriber,
-    PythonSidecarTranscriber, TranscribedSegment, Transcriber, TranscriptionRequest,
+    PythonSidecarTranscriber, SIDECAR_SCRIPT, TranscribedSegment, Transcriber,
+    TranscriptionRequest,
 };
 pub use audio::{
     AudioProbe, CancelToken, ChunkConfig, ChunkWindow, PreparedAudio, PreparedChunk, TempWorkDir,
@@ -39,8 +40,8 @@ pub use models::{
 };
 pub use models_manager::{
     DownloadProgress, DownloadProgressCallback, InstalledModel, ModelCatalogEntry, catalog,
-    download_and_install, download_model, find_model, install_model_from_reader,
-    mark_model_installed, register_catalog, sha256_hex,
+    download_and_install, download_model, file_sha256, find_model, install_model_from_reader,
+    mark_model_installed, register_catalog, sha256_hex, verify_installed_model,
 };
 pub use myanmar::{
     CleanupOptions, Encoding, clean_text, convert_text, detect_encoding, is_zawgyi,

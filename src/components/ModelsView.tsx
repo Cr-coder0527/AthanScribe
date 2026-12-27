@@ -33,6 +33,14 @@ export default function ModelsView({
         </button>
       </div>
 
+      <p className="license-note">
+        <strong>License &amp; catalog note:</strong> weights marked CC BY-NC 4.0 are for
+        non-commercial use only; re-check each model&apos;s upstream license before redistribution
+        or commercial use. Download URLs and sizes are catalog placeholders until verified.
+        Installed models run through the Python sidecar (<code>python3</code> + the backend&apos;s
+        packages) — missing runtimes surface as actionable job errors.
+      </p>
+
       {models.length === 0 ? (
         <p className="empty-state">No models registered yet.</p>
       ) : (
@@ -61,7 +69,14 @@ export default function ModelsView({
                   <span className="chip">
                     {model.backend ? BACKEND_LABELS[model.backend] : "Unknown backend"}
                   </span>
-                  <span className="chip">License: {model.license ?? "unknown"}</span>
+                  <span
+                    className={
+                      (model.license ?? "").includes("NC") ? "chip chip-warn" : "chip"
+                    }
+                  >
+                    License: {model.license ?? "unknown"}
+                    {(model.license ?? "").includes("NC") ? " (non-commercial)" : ""}
+                  </span>
                   <span className="chip">Size: {formatBytes(model.size_bytes)}</span>
                 </div>
 

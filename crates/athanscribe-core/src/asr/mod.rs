@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 use crate::error::Result;
 
 pub use mock::{MOCK_SAMPLE_TEXTS, MockTranscriber};
-pub use runners::{LocalModelRunner, PythonSidecarTranscriber};
+pub use runners::{LocalModelRunner, PythonSidecarTranscriber, SIDECAR_SCRIPT};
 
 /// One audio chunk handed to a transcriber.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -104,10 +104,17 @@ export default function AudioDropzone({
         </div>
       </div>
 
-      {installedModels.length === 0 && (
+      {installedModels.length === 0 ? (
         <p className="hint">
-          No local models installed yet — download one in the <strong>Models</strong> tab. Mock
-          output is used until real weights are wired up.
+          No local models installed yet — download one in the <strong>Models</strong> tab. Installed
+          models run through the Python sidecar (<code>python3</code> plus the backend&apos;s
+          packages); MockTranscriber always works offline.
+        </p>
+      ) : (
+        <p className="hint">
+          Installed models run through the Python sidecar (<code>python3</code> and backend
+          packages). Override with <code>ATHANSCRIBE_PYTHON</code> or{" "}
+          <code>ATHANSCRIBE_SIDECAR_SCRIPT</code> if needed.
         </p>
       )}
     </section>

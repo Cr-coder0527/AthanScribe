@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
-use athanscribe_core::{CancelToken, CoreError, Database, register_catalog};
+use athanscribe_core::{CancelToken, CoreError, Database, SIDECAR_SCRIPT, register_catalog};
 
 type CancelMap = Arc<Mutex<HashMap<String, CancelToken>>>;
 
@@ -16,6 +16,8 @@ pub struct AppState {
     pub models_dir: PathBuf,
     /// Directory for per-job preprocessing work (normalized WAV + chunks).
     pub jobs_dir: PathBuf,
+    /// Bundled Python sidecar script written into app data on startup.
+    pub sidecar_script: PathBuf,
     /// Cancel tokens for running pipeline jobs, keyed by job id.
     pub job_cancels: CancelMap,
     /// Cancel tokens for running model downloads, keyed by model id.
@@ -36,11 +38,19 @@ impl AppState {
         std::fs::create_dir_all(&models_dir)?;
         std::fs::create_dir_all(&jobs_dir)?;
 
+        // Ship the reference sidecar script with the app data directory so
+        // installed models can run through python3 without extra setup.
+        let sidecar_dir = app_data_dir.join("sidecar");
+        std::fs::create_dir_all(&sidecar_dir)?;
+        let sidecar_script = sidecar_dir.join("athanscribe_sidecar.py");
+        std::fs::write(&sidecar_script, SIDECAR_SCRIPT)?;
+
         Ok(Self {
             db: Mutex::new(db),
             db_path,
             models_dir,
             jobs_dir,
+            sidecar_script,
             job_cancels: Arc::new(Mutex::new(HashMap::new())),
             download_cancels: Arc::new(Mutex::new(HashMap::new())),
         })

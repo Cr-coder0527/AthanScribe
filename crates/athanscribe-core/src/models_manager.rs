@@ -1,10 +1,24 @@
 //! Curated open-source Burmese ASR model catalog and streaming downloader.
 //!
+//! # Catalog hygiene
+//!
 //! The catalog is static metadata (ids, licenses, approximate sizes, backend,
-//! URLs). Sizes and URLs are curated defaults and should be verified against
-//! upstream before publishing downloads; `sha256` is `None` where the upstream
-//! project does not publish a checksum, and every download computes the actual
-//! SHA-256 and stores it in the database either way.
+//! URLs). **Download URLs, sizes and file names are placeholders** chosen as
+//! catalog defaults: verify them against upstream releases before relying on
+//! them, and update `catalog()` when the hosting location changes.
+//! `sha256` is `None` where the upstream project does not publish a checksum;
+//! every download still computes the actual SHA-256 and stores it in the
+//! `models` table, and [`verify_installed_model`] re-checks installed files
+//! against that digest before a transcription run.
+//!
+//! # License notes
+//!
+//! - `omniasr-burmese-gguf`: CC BY-NC 4.0 (non-commercial only)
+//! - `whisper-small-myanmar-onnx`: Apache-2.0
+//! - `seamless-m4t-v2-large`: CC BY-NC 4.0 (non-commercial only)
+//!
+//! Licenses are recorded verbatim from upstream and surfaced in the Models
+//! tab; re-verify them before redistribution or commercial use.
 
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
@@ -151,6 +165,58 @@ fn part_path_for(final_path: &Path) -> PathBuf {
     let mut part = final_path.as_os_str().to_os_string();
     part.push(".part");
     PathBuf::from(part)
+}
+
+/// Compute the lowercase hex SHA-256 of a file on disk (streamed).
+pub async fn file_sha256(path: &Path) -> Result<String> {
+    let mut file = tokio::fs::File::open(path).await?;
+    let mut hasher = Sha256::new();
+    let mut buffer = vec![0u8; TRANSFER_BUFFER];
+    loop {
+        let read = file.read(&mut buffer).await?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buffer[..read]);
+    }
+    Ok(digest_hex(hasher.finalize()))
+}
+
+/// Validate that a model record is installed, its file exists, and (when a
+/// digest is recorded) its SHA-256 still matches.
+///
+/// Errors carry actionable messages so the UI can tell the user what to fix.
+pub async fn verify_installed_model(metadata: &ModelMetadata) -> Result<()> {
+    if !metadata.installed {
+        return Err(CoreError::Model(format!(
+            "model `{}` is not installed yet; download it from the Models tab",
+            metadata.name
+        )));
+    }
+    let Some(path) = metadata.path.as_deref() else {
+        return Err(CoreError::Model(format!(
+            "model `{}` has no local path recorded; re-download it from the Models tab",
+            metadata.name
+        )));
+    };
+    let path = Path::new(path);
+    if !path.is_file() {
+        return Err(CoreError::Model(format!(
+            "model file for `{}` is missing at `{}`; download it again from the Models tab",
+            metadata.name,
+            path.display()
+        )));
+    }
+    if let Some(expected) = metadata.sha256.as_deref().filter(|sha| !sha.is_empty()) {
+        let actual = file_sha256(path).await?;
+        if !expected.eq_ignore_ascii_case(&actual) {
+            return Err(CoreError::ChecksumMismatch {
+                expected: expected.to_string(),
+                actual,
+            });
+        }
+    }
+    Ok(())
 }
 
 struct PartWriter {
@@ -719,6 +785,61 @@ mod tests {
             events.last().expect("last").downloaded_bytes,
             bytes.len() as u64
         );
+    }
+
+    #[tokio::test]
+    async fn verify_installed_model_checks_presence_and_checksum() {
+        let work = TempWorkDir::new("athanscribe-verify-model").expect("temp dir");
+        let bytes = payload(6_000);
+        let entry = test_entry(&bytes, Some(sha256_hex(&bytes)), "http://127.0.0.1:1/unused");
+        let reader: &[u8] = &bytes;
+        let installed = install_model_from_reader(&entry, work.path(), reader, None, None, None)
+            .await
+            .expect("install");
+
+        verify_installed_model(&installed.metadata)
+            .await
+            .expect("intact install");
+
+        // Tampered checksum is reported as a checksum mismatch.
+        let mut tampered = installed.metadata.clone();
+        tampered.sha256 = Some("0".repeat(64));
+        let err = verify_installed_model(&tampered)
+            .await
+            .expect_err("checksum mismatch");
+        assert!(matches!(err, CoreError::ChecksumMismatch { .. }));
+
+        // Missing file on disk.
+        let mut missing = installed.metadata.clone();
+        missing.path = Some(
+            work.path()
+                .join("gone.bin")
+                .to_string_lossy()
+                .to_string(),
+        );
+        let err = verify_installed_model(&missing)
+            .await
+            .expect_err("missing file");
+        assert!(matches!(err, CoreError::Model(message) if message.contains("missing")));
+
+        // Not marked installed.
+        let mut not_installed = installed.metadata.clone();
+        not_installed.installed = false;
+        let err = verify_installed_model(&not_installed)
+            .await
+            .expect_err("not installed");
+        assert!(matches!(err, CoreError::Model(message) if message.contains("not installed")));
+
+        // Metadata without any recorded checksum only checks presence.
+        let mut no_sha = installed.metadata.clone();
+        no_sha.sha256 = None;
+        verify_installed_model(&no_sha)
+            .await
+            .expect("presence-only check");
+
+        // file_sha256 matches the in-memory digest.
+        let digest = file_sha256(&installed.path).await.expect("hash file");
+        assert_eq!(digest, sha256_hex(&bytes));
     }
 
     #[tokio::test]

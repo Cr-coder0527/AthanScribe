@@ -39,6 +39,10 @@ pub enum CoreError {
     #[error("transcription failed: {0}")]
     Asr(String),
 
+    /// Local model is missing, not installed or failed validation.
+    #[error("model error: {0}")]
+    Model(String),
+
     /// Downloaded bytes did not match the expected SHA-256 checksum.
     #[error("checksum mismatch: expected {expected}, found {actual}")]
     ChecksumMismatch { expected: String, actual: String },
