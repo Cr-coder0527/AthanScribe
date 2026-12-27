@@ -1,0 +1,153 @@
+// TypeScript mirrors of the Rust IPC payloads in `athanscribe-core` and
+// `src-tauri/src/commands.rs`.
+
+export type JobStatus =
+  | "queued"
+  | "preprocessing"
+  | "transcribing"
+  | "merging"
+  | "completed"
+  | "failed"
+  | "cancelled";
+
+export type RunStatus = "pending" | "running" | "completed" | "failed" | "cancelled";
+
+export type ModelBackend = "gguf" | "onnx" | "python_sidecar";
+
+export type Encoding = "unicode" | "zawgyi";
+
+export type PipelineStage =
+  | "preprocessing"
+  | "transcribing"
+  | "merging"
+  | "persisting"
+  | "completed"
+  | "failed"
+  | "cancelled";
+
+export type ExportFormat = "srt" | "txt" | "json" | "docx";
+
+export interface AppInfo {
+  name: string;
+  version: string;
+}
+
+export interface TranscriptionJob {
+  id: string;
+  source_path: string;
+  status: JobStatus;
+  duration_ms: number | null;
+  error: string | null;
+  created_at: number;
+  updated_at: number;
+}
+
+export interface TranscriptionRun {
+  id: string;
+  job_id: string;
+  model_id: string | null;
+  status: RunStatus;
+  error: string | null;
+  created_at: number;
+  updated_at: number;
+}
+
+export interface TranscriptSegment {
+  id: number;
+  run_id: string;
+  chunk_id: number | null;
+  chunk_index: number;
+  start_ms: number;
+  end_ms: number;
+  raw_text: string;
+  edited_text: string | null;
+  speaker: string | null;
+  created_at: number;
+  updated_at: number;
+}
+
+export interface ModelMetadata {
+  id: string;
+  name: string;
+  language: string;
+  version: string | null;
+  path: string | null;
+  description: string | null;
+  backend: ModelBackend | null;
+  license: string | null;
+  size_bytes: number | null;
+  sha256: string | null;
+  installed: boolean;
+  created_at: number;
+}
+
+export interface ProgressEvent {
+  stage: PipelineStage;
+  current_chunk: number;
+  total_chunks: number;
+  percent: number;
+  message: string | null;
+}
+
+export interface JobProgressPayload {
+  job_id: string;
+  run_id: string;
+  event: ProgressEvent;
+}
+
+export interface DownloadProgress {
+  downloaded_bytes: number;
+  total_bytes: number | null;
+}
+
+export interface ModelDownloadProgressPayload {
+  model_id: string;
+  progress: DownloadProgress;
+}
+
+export interface ModelDownloadFinishedPayload {
+  model_id: string;
+  success: boolean;
+  model: ModelMetadata | null;
+  error: string | null;
+}
+
+export interface JobTranscript {
+  job: TranscriptionJob;
+  run_id: string | null;
+  runs: TranscriptionRun[];
+  segments: TranscriptSegment[];
+}
+
+export interface AudioProbe {
+  duration_ms: number;
+  sample_rate: number;
+  channels: number;
+  format_name: string;
+  codec_name: string | null;
+  size_bytes: number | null;
+}
+
+export interface ExportOptions {
+  encoding: Encoding;
+  use_edited_text: boolean;
+  cleanup_text: boolean;
+  include_metadata: boolean;
+  include_timestamps: boolean;
+  include_speakers: boolean;
+  max_line_chars: number;
+  docx_font: string;
+}
+
+export function defaultExportOptions(): ExportOptions {
+  return {
+    encoding: "unicode",
+    use_edited_text: true,
+    cleanup_text: true,
+    include_metadata: true,
+    include_timestamps: true,
+    include_speakers: true,
+    max_line_chars: 42,
+    docx_font: "Noto Sans Myanmar",
+  };
+}

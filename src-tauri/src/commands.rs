@@ -1,0 +1,402 @@
+//! Tauri IPC commands mirroring `athanscribe-core` operations.
+
+use std::path::{Path, PathBuf};
+
+use athanscribe_core::{
+    AudioProbe, CoreError, Database, DownloadProgress, Encoding, ExportFormat, ExportMetadata,
+    ExportOptions, MockTranscriber, ModelMetadata, PipelineConfig, PipelineStage, ProgressEvent,
+    ProgressSink, TranscriptSegment, TranscriptionJob, TranscriptionRun, convert_text,
+    detect_encoding, download_and_install, export_to_file, find_model, now_ms, probe_audio,
+    run_pipeline,
+};
+use serde::Serialize;
+
+use crate::state::AppState;
+
+/// Event name for pipeline progress payloads.
+pub const EVENT_JOB_PROGRESS: &str = "job-progress";
+/// Event name for model download progress payloads.
+pub const EVENT_MODEL_DOWNLOAD_PROGRESS: &str = "model-download-progress";
+/// Event name emitted once a model download finishes (success or failure).
+pub const EVENT_MODEL_DOWNLOAD_FINISHED: &str = "model-download-finished";
+
+/// Run a non-`Send` async task on its own current-thread Tokio runtime.
+///
+/// `athanscribe-core`'s `Database` wraps `rusqlite::Connection`, which is not
+/// `Sync`, so futures holding `&Database` cannot be spawned on the shared
+/// multi-threaded runtime. A dedicated thread with its own runtime keeps those
+/// futures local while the rest of the app stays async.
+fn spawn_task<F, Fut>(task: F)
+where
+    F: FnOnce() -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = ()>,
+{
+    std::thread::spawn(move || {
+        match tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+        {
+            Ok(runtime) => runtime.block_on(task()),
+            Err(err) => eprintln!("athanscribe: failed to start task runtime: {err}"),
+        }
+    });
+}
+
+/// Basic application identity.
+#[derive(Debug, Clone, Serialize)]
+pub struct AppInfo {
+    pub name: String,
+    pub version: String,
+}
+
+/// Progress payload for a job pipeline run.
+#[derive(Debug, Clone, Serialize)]
+pub struct JobProgressPayload {
+    pub job_id: String,
+    pub run_id: String,
+    pub event: ProgressEvent,
+}
+
+/// Progress payload for a model download.
+#[derive(Debug, Clone, Serialize)]
+pub struct ModelDownloadProgressPayload {
+    pub model_id: String,
+    pub progress: DownloadProgress,
+}
+
+/// Terminal payload for a model download.
+#[derive(Debug, Clone, Serialize)]
+pub struct ModelDownloadFinishedPayload {
+    pub model_id: String,
+    pub success: bool,
+    pub model: Option<ModelMetadata>,
+    pub error: Option<String>,
+}
+
+/// Job plus its runs and the ordered segments of the selected run.
+#[derive(Debug, Clone, Serialize)]
+pub struct JobTranscript {
+    pub job: TranscriptionJob,
+    pub run_id: Option<String>,
+    pub runs: Vec<TranscriptionRun>,
+    pub segments: Vec<TranscriptSegment>,
+}
+
+#[tauri::command]
+pub fn app_info() -> AppInfo {
+    AppInfo {
+        name: "AthanScribe".to_string(),
+        version: athanscribe_core::version().to_string(),
+    }
+}
+
+// ----------------------------------------------------------------------
+// Jobs & pipeline
+// ----------------------------------------------------------------------
+
+#[tauri::command]
+pub fn list_jobs(state: tauri::State<'_, AppState>) -> Result<Vec<TranscriptionJob>, String> {
+    state.db_op(|db| db.list_jobs())
+}
+
+#[tauri::command]
+pub fn create_and_start_job(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+    source_path: String,
+    model_id: Option<String>,
+) -> Result<TranscriptionJob, String> {
+    let job = state.db_op(|db| db.create_job(&source_path))?;
+    let run = state.db_op(|db| db.create_run(&job.id, model_id.as_deref()))?;
+
+    let work_dir = state.jobs_dir.join(&job.id);
+    std::fs::create_dir_all(&work_dir).map_err(|err| err.to_string())?;
+
+    let token = state.register_job_cancel(&job.id);
+    let db_path = state.db_path.clone();
+    let cancels = std::sync::Arc::clone(&state.job_cancels);
+    let job_id = job.id.clone();
+    let run_id = run.id.clone();
+
+    spawn_task(move || async move {
+        run_job_task(
+            app,
+            db_path,
+            job_id.clone(),
+            run_id,
+            source_path,
+            work_dir,
+            token,
+        )
+        .await;
+        if let Ok(mut map) = cancels.lock() {
+            map.remove(&job_id);
+        }
+    });
+
+    Ok(job)
+}
+
+async fn run_job_task(
+    app: tauri::AppHandle,
+    db_path: PathBuf,
+    job_id: String,
+    run_id: String,
+    source_path: String,
+    work_dir: PathBuf,
+    token: athanscribe_core::CancelToken,
+) {
+    use tauri::Emitter;
+
+    let db = match Database::open(&db_path) {
+        Ok(db) => db,
+        Err(err) => {
+            let _ = app.emit(
+                EVENT_JOB_PROGRESS,
+                JobProgressPayload {
+                    job_id,
+                    run_id,
+                    event: ProgressEvent {
+                        stage: PipelineStage::Failed,
+                        current_chunk: 0,
+                        total_chunks: 0,
+                        percent: 0,
+                        message: Some(err.to_string()),
+                    },
+                },
+            );
+            return;
+        }
+    };
+
+    // MockTranscriber is used until real model inference is wired up.
+    let transcriber = MockTranscriber::new();
+    let config = PipelineConfig::new("my");
+
+    let app_for_sink = app.clone();
+    let job_for_sink = job_id.clone();
+    let run_for_sink = run_id.clone();
+    let sink = ProgressSink::callback(move |event: ProgressEvent| {
+        let payload = JobProgressPayload {
+            job_id: job_for_sink.clone(),
+            run_id: run_for_sink.clone(),
+            event,
+        };
+        let _ = app_for_sink.emit(EVENT_JOB_PROGRESS, payload);
+    });
+
+    // Status transitions (Completed / Failed / Cancelled) are persisted by
+    // `run_pipeline` itself and surfaced through the progress sink.
+    let _ = run_pipeline(
+        &db,
+        &job_id,
+        &run_id,
+        Path::new(&source_path),
+        &transcriber,
+        &config,
+        &work_dir,
+        Some(&token),
+        &sink,
+    )
+    .await;
+}
+
+#[tauri::command]
+pub fn cancel_job(state: tauri::State<'_, AppState>, job_id: String) -> Result<bool, String> {
+    state.cancel_job(&job_id)
+}
+
+#[tauri::command]
+pub fn get_job_transcript(
+    state: tauri::State<'_, AppState>,
+    job_id: String,
+    run_id: Option<String>,
+) -> Result<JobTranscript, String> {
+    state.db_op(|db| {
+        let job = db.get_job(&job_id)?;
+        let runs = db.list_runs(&job_id)?;
+        let selected = match run_id {
+            Some(requested) => {
+                if !runs.iter().any(|run| run.id == requested) {
+                    return Err(CoreError::NotFound(format!("run `{requested}`")));
+                }
+                Some(requested)
+            }
+            None => runs.last().map(|run| run.id.clone()),
+        };
+        let segments = match &selected {
+            Some(id) => db.list_segments(id)?,
+            None => Vec::new(),
+        };
+        Ok(JobTranscript {
+            job,
+            run_id: selected,
+            runs,
+            segments,
+        })
+    })
+}
+
+// ----------------------------------------------------------------------
+// Transcript editing
+// ----------------------------------------------------------------------
+
+#[tauri::command]
+pub fn update_segment_text(
+    state: tauri::State<'_, AppState>,
+    segment_id: i64,
+    edited_text: Option<String>,
+) -> Result<TranscriptSegment, String> {
+    state.db_op(|db| db.update_segment_edited_text(segment_id, edited_text.as_deref()))
+}
+
+#[tauri::command]
+pub fn update_segment_speaker(
+    state: tauri::State<'_, AppState>,
+    segment_id: i64,
+    speaker: Option<String>,
+) -> Result<TranscriptSegment, String> {
+    state.db_op(|db| db.update_segment_speaker(segment_id, speaker.as_deref()))
+}
+
+// ----------------------------------------------------------------------
+// Myanmar encoding helpers
+// ----------------------------------------------------------------------
+
+#[tauri::command]
+pub fn convert_myanmar_text(text: String, encoding: String) -> Result<String, String> {
+    let encoding: Encoding = encoding.parse().map_err(|err: CoreError| err.to_string())?;
+    Ok(convert_text(&text, encoding))
+}
+
+#[tauri::command]
+pub fn detect_myanmar_encoding(text: String) -> String {
+    detect_encoding(&text).as_str().to_string()
+}
+
+// ----------------------------------------------------------------------
+// Models
+// ----------------------------------------------------------------------
+
+#[tauri::command]
+pub fn list_models(state: tauri::State<'_, AppState>) -> Result<Vec<ModelMetadata>, String> {
+    state.db_op(|db| db.list_models())
+}
+
+#[tauri::command]
+pub fn download_model(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+    model_id: String,
+) -> Result<(), String> {
+    use tauri::Emitter;
+
+    let entry = find_model(&model_id)
+        .cloned()
+        .ok_or_else(|| format!("unknown model `{model_id}`"))?;
+
+    let token = state.register_download_cancel(&model_id);
+    let db_path = state.db_path.clone();
+    let models_dir = state.models_dir.clone();
+    let cancels = std::sync::Arc::clone(&state.download_cancels);
+    let id = model_id.clone();
+
+    spawn_task(move || async move {
+        let result: Result<ModelMetadata, String> = async {
+            let db = Database::open(&db_path).map_err(|err| err.to_string())?;
+            let app_for_progress = app.clone();
+            let id_for_progress = id.clone();
+            let callback = move |progress: DownloadProgress| {
+                let _ = app_for_progress.emit(
+                    EVENT_MODEL_DOWNLOAD_PROGRESS,
+                    ModelDownloadProgressPayload {
+                        model_id: id_for_progress.clone(),
+                        progress,
+                    },
+                );
+            };
+            let installed =
+                download_and_install(&db, &entry, &models_dir, Some(&token), Some(&callback))
+                    .await
+                    .map_err(|err| err.to_string())?;
+            Ok(installed.metadata)
+        }
+        .await;
+
+        let payload = match &result {
+            Ok(model) => ModelDownloadFinishedPayload {
+                model_id: id.clone(),
+                success: true,
+                model: Some(model.clone()),
+                error: None,
+            },
+            Err(error) => ModelDownloadFinishedPayload {
+                model_id: id.clone(),
+                success: false,
+                model: None,
+                error: Some(error.clone()),
+            },
+        };
+        let _ = app.emit(EVENT_MODEL_DOWNLOAD_FINISHED, payload);
+
+        if let Ok(mut map) = cancels.lock() {
+            map.remove(&id);
+        }
+    });
+
+    Ok(())
+}
+
+#[tauri::command]
+pub fn cancel_model_download(
+    state: tauri::State<'_, AppState>,
+    model_id: String,
+) -> Result<bool, String> {
+    state.cancel_download(&model_id)
+}
+
+// ----------------------------------------------------------------------
+// Audio probe & export
+// ----------------------------------------------------------------------
+
+#[tauri::command]
+pub async fn probe_audio_file(path: String) -> Result<AudioProbe, String> {
+    probe_audio(Path::new(&path), None)
+        .await
+        .map_err(|err| err.to_string())
+}
+
+#[tauri::command]
+pub fn export_transcript(
+    state: tauri::State<'_, AppState>,
+    job_id: String,
+    run_id: String,
+    format: String,
+    options: ExportOptions,
+    output_path: String,
+) -> Result<String, String> {
+    let format = ExportFormat::from_extension(&format)
+        .ok_or_else(|| format!("unsupported export format `{format}`"))?;
+
+    state.db_op(|db| {
+        let job = db.get_job(&job_id)?;
+        let run = db.get_run(&run_id)?;
+        if run.job_id != job_id {
+            return Err(CoreError::InvalidConfig(format!(
+                "run `{run_id}` does not belong to job `{job_id}`"
+            )));
+        }
+        let segments = db.list_segments(&run_id)?;
+        let mut metadata = ExportMetadata::new(
+            job.id.clone(),
+            run.id.clone(),
+            run.model_id.as_deref(),
+            job.duration_ms,
+        );
+        metadata.source_path = Some(job.source_path.clone());
+        metadata.generated_at = Some(now_ms());
+
+        export_to_file(format, &output_path, &segments, &metadata, &options)?;
+        Ok(output_path.clone())
+    })
+}

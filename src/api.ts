@@ -1,0 +1,159 @@
+import { invoke } from "@tauri-apps/api/core";
+import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+import { open, save } from "@tauri-apps/plugin-dialog";
+
+import type {
+  AppInfo,
+  AudioProbe,
+  Encoding,
+  ExportFormat,
+  ExportOptions,
+  JobProgressPayload,
+  JobTranscript,
+  ModelDownloadFinishedPayload,
+  ModelDownloadProgressPayload,
+  ModelMetadata,
+  TranscriptSegment,
+  TranscriptionJob,
+} from "./types";
+
+export const api = {
+  appInfo: () => invoke<AppInfo>("app_info"),
+
+  // Jobs & pipeline
+  listJobs: () => invoke<TranscriptionJob[]>("list_jobs"),
+  createAndStartJob: (sourcePath: string, modelId: string | null) =>
+    invoke<TranscriptionJob>("create_and_start_job", { sourcePath, modelId }),
+  cancelJob: (jobId: string) => invoke<boolean>("cancel_job", { jobId }),
+  getJobTranscript: (jobId: string, runId: string | null = null) =>
+    invoke<JobTranscript>("get_job_transcript", { jobId, runId }),
+
+  // Transcript editing
+  updateSegmentText: (segmentId: number, editedText: string | null) =>
+    invoke<TranscriptSegment>("update_segment_text", { segmentId, editedText }),
+  updateSegmentSpeaker: (segmentId: number, speaker: string | null) =>
+    invoke<TranscriptSegment>("update_segment_speaker", { segmentId, speaker }),
+
+  // Myanmar helpers
+  convertMyanmarText: (text: string, encoding: Encoding) =>
+    invoke<string>("convert_myanmar_text", { text, encoding }),
+  detectMyanmarEncoding: (text: string) =>
+    invoke<Encoding>("detect_myanmar_encoding", { text }),
+
+  // Models
+  listModels: () => invoke<ModelMetadata[]>("list_models"),
+  downloadModel: (modelId: string) => invoke<void>("download_model", { modelId }),
+  cancelModelDownload: (modelId: string) => invoke<boolean>("cancel_model_download", { modelId }),
+
+  // Audio probe & export
+  probeAudioFile: (path: string) => invoke<AudioProbe>("probe_audio_file", { path }),
+  exportTranscript: (
+    jobId: string,
+    runId: string,
+    format: ExportFormat,
+    options: ExportOptions,
+    outputPath: string,
+  ) => invoke<string>("export_transcript", { jobId, runId, format, options, outputPath }),
+
+  // Events
+  onJobProgress: (handler: (payload: JobProgressPayload) => void): Promise<UnlistenFn> =>
+    listen<JobProgressPayload>("job-progress", (event) => handler(event.payload)),
+  onModelDownloadProgress: (
+    handler: (payload: ModelDownloadProgressPayload) => void,
+  ): Promise<UnlistenFn> =>
+    listen<ModelDownloadProgressPayload>("model-download-progress", (event) =>
+      handler(event.payload),
+    ),
+  onModelDownloadFinished: (
+    handler: (payload: ModelDownloadFinishedPayload) => void,
+  ): Promise<UnlistenFn> =>
+    listen<ModelDownloadFinishedPayload>("model-download-finished", (event) =>
+      handler(event.payload),
+    ),
+
+  // Native dialogs
+  pickAudioFile: async (): Promise<string | null> => {
+    const result = await open({
+      multiple: false,
+      directory: false,
+      title: "Choose an audio file",
+      filters: [
+        {
+          name: "Audio",
+          extensions: ["wav", "mp3", "m4a", "flac", "ogg", "aac", "opus", "mp4", "webm"],
+        },
+      ],
+    });
+    if (Array.isArray(result)) {
+      return result[0] ?? null;
+    }
+    return result ?? null;
+  },
+  pickSavePath: async (defaultName: string): Promise<string | null> => {
+    const result = await save({ defaultPath: defaultName });
+    return result ?? null;
+  },
+};
+
+/** Extract a readable message from an IPC rejection. */
+export function errorMessage(error: unknown): string {
+  if (typeof error === "string") return error;
+  if (error instanceof Error) return error.message;
+  try {
+    return JSON.stringify(error);
+  } catch {
+    return String(error);
+  }
+}
+
+/** Format milliseconds as `HH:MM:SS,mmm`. */
+export function formatTimestamp(ms: number): string {
+  const total = Math.max(0, Math.round(ms));
+  const hours = Math.floor(total / 3_600_000);
+  const minutes = Math.floor((total % 3_600_000) / 60_000);
+  const seconds = Math.floor((total % 60_000) / 1_000);
+  const millis = total % 1_000;
+  const pad = (value: number, width: number) => String(value).padStart(width, "0");
+  return `${pad(hours, 2)}:${pad(minutes, 2)}:${pad(seconds, 2)},${pad(millis, 3)}`;
+}
+
+/** Human-friendly duration such as `5m 40s` or `2h 3m`. */
+export function formatDuration(ms: number | null): string {
+  if (ms === null || ms <= 0) return "—";
+  const totalSeconds = Math.round(ms / 1000);
+  const hours = Math.floor(totalSeconds / 3600);
+  const minutes = Math.floor((totalSeconds % 3600) / 60);
+  const seconds = totalSeconds % 60;
+  if (hours > 0) return `${hours}h ${minutes}m`;
+  if (minutes > 0) return `${minutes}m ${seconds}s`;
+  return `${seconds}s`;
+}
+
+/** Human-friendly byte size. */
+export function formatBytes(bytes: number | null): string {
+  if (bytes === null || bytes <= 0) return "—";
+  const units = ["B", "KB", "MB", "GB", "TB"];
+  let value = bytes;
+  let unit = 0;
+  while (value >= 1024 && unit < units.length - 1) {
+    value /= 1024;
+    unit += 1;
+  }
+  return unit === 0 ? `${value} B` : `${value.toFixed(value >= 100 ? 0 : 1)} ${units[unit]}`;
+}
+
+/** Format an epoch-millisecond timestamp for the job history list. */
+export function formatDateTime(epochMs: number): string {
+  const date = new Date(epochMs);
+  if (Number.isNaN(date.getTime())) return "—";
+  return date.toLocaleString();
+}
+
+export function basename(path: string): string {
+  const parts = path.split(/[\\/]/);
+  return parts[parts.length - 1] || path;
+}
+
+export function statusLabel(status: string): string {
+  return status.charAt(0).toUpperCase() + status.slice(1);
+}

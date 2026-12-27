@@ -1,23 +1,39 @@
-use serde::Serialize;
+mod commands;
+mod state;
 
-#[derive(Debug, Serialize)]
-pub struct AppInfo {
-    pub name: String,
-    pub version: String,
-}
-
-#[tauri::command]
-fn app_info() -> AppInfo {
-    AppInfo {
-        name: "AthanScribe".to_string(),
-        version: athanscribe_core::version().to_string(),
-    }
-}
+use state::AppState;
+use tauri::Manager;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
-        .invoke_handler(tauri::generate_handler![app_info])
+        .plugin(tauri_plugin_dialog::init())
+        .setup(|app| {
+            let app_data_dir = app
+                .path()
+                .app_data_dir()
+                .map_err(|err| format!("could not resolve app data dir: {err}"))?;
+            let state = AppState::initialize(app_data_dir)
+                .map_err(|err| format!("could not initialize app state: {err}"))?;
+            app.manage(state);
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![
+            commands::app_info,
+            commands::list_jobs,
+            commands::create_and_start_job,
+            commands::cancel_job,
+            commands::get_job_transcript,
+            commands::update_segment_text,
+            commands::update_segment_speaker,
+            commands::convert_myanmar_text,
+            commands::detect_myanmar_encoding,
+            commands::list_models,
+            commands::download_model,
+            commands::cancel_model_download,
+            commands::probe_audio_file,
+            commands::export_transcript,
+        ])
         .run(tauri::generate_context!())
         .expect("error while running AthanScribe");
 }

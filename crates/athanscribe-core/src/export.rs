@@ -51,7 +51,8 @@ impl ExportFormat {
 }
 
 /// Options shared by all exporters.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct ExportOptions {
     /// Output script: canonical Unicode, or Zawgyi for legacy viewers.
     pub encoding: Encoding,
