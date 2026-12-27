@@ -903,6 +903,27 @@ textarea:focus {
   justify-content: flex-end;
 }
 
+.model-badges {
+  display: flex;
+  align-items: center;
+  gap: 0.35rem;
+  flex-shrink: 0;
+}
+
+.custom-model-form {
+  display: flex;
+  flex-direction: column;
+  gap: 0.65rem;
+  border: 1px solid var(--border);
+  border-radius: 0.7rem;
+  padding: 0.85rem 0.9rem;
+  background: var(--surface-2);
+}
+
+.custom-model-form h3 {
+  font-size: 0.95rem;
+}
+
 /* ---------- Modal ---------- */
 
 .modal-backdrop {

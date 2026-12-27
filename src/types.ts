@@ -12,7 +12,9 @@ export type JobStatus =
 
 export type RunStatus = "pending" | "running" | "completed" | "failed" | "cancelled";
 
-export type ModelBackend = "gguf" | "onnx" | "python_sidecar";
+export type ModelBackend = "gguf" | "onnx" | "seamless" | "custom_sidecar";
+
+export type ModelSourceKind = "catalog" | "local_file" | "local_dir" | "hf_repo";
 
 export type Encoding = "unicode" | "zawgyi";
 
@@ -71,7 +73,10 @@ export interface ModelMetadata {
   name: string;
   language: string;
   version: string | null;
-  path: string | null;
+  source_kind: ModelSourceKind;
+  model_path: string | null;
+  vocab_path: string | null;
+  extra_args: string | null;
   description: string | null;
   backend: ModelBackend | null;
   license: string | null;
@@ -79,6 +84,16 @@ export interface ModelMetadata {
   sha256: string | null;
   installed: boolean;
   created_at: number;
+}
+
+export interface CustomModelSpec {
+  name: string;
+  backend: ModelBackend;
+  source_kind: ModelSourceKind;
+  model_path: string;
+  vocab_path?: string | null;
+  extra_args?: string | null;
+  language?: string | null;
 }
 
 export interface ProgressEvent {

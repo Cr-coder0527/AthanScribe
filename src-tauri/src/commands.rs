@@ -3,12 +3,14 @@
 use std::path::{Path, PathBuf};
 
 use athanscribe_core::{
-    AudioProbe, CoreError, Database, DownloadProgress, Encoding, ExportFormat, ExportMetadata,
-    ExportOptions, JobStatus, MockTranscriber, ModelMetadata, PipelineConfig, PipelineStage,
-    ProgressEvent, ProgressSink, PythonSidecarTranscriber, RunStatus, Transcriber,
-    TranscriptSegment, TranscriptionJob, TranscriptionRun, convert_text, detect_encoding,
-    download_and_install, export_to_file, find_model, now_ms, probe_audio, run_pipeline,
-    verify_installed_model,
+    AudioProbe, CoreError, CustomModelSpec, Database, DownloadProgress, Encoding, ExportFormat,
+    ExportMetadata, ExportOptions, JobStatus, MockTranscriber, ModelBackend, ModelMetadata,
+    ModelSourceKind, PipelineConfig, PipelineStage, ProgressEvent, ProgressSink,
+    PythonSidecarTranscriber, RunStatus, Transcriber, TranscriptSegment, TranscriptionJob,
+    TranscriptionRun, convert_text, detect_encoding, download_and_install, export_to_file,
+    find_model, now_ms, parse_extra_args, probe_audio,
+    register_custom_model as register_custom_model_core, remove_custom_model as remove_custom_model_core,
+    run_pipeline, verify_installed_model,
 };
 use serde::Serialize;
 
@@ -159,31 +161,57 @@ async fn build_transcriber(
         ))
     })?;
     verify_installed_model(&model).await?;
-    let model_path = model.path.clone().ok_or_else(|| {
-        CoreError::Model(format!(
-            "model `{}` has no local path recorded; re-download it from the Models tab",
+    let model_path = model
+        .model_path
+        .clone()
+        .filter(|path| !path.trim().is_empty())
+        .ok_or_else(|| {
+            CoreError::Model(format!(
+                "model `{}` has no model path recorded; download or re-register it from the Models tab",
+                model.name
+            ))
+        })?;
+
+    let script_override = std::env::var("ATHANSCRIBE_SIDECAR_SCRIPT")
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+        .map(PathBuf::from);
+    let backend = model.backend.unwrap_or(ModelBackend::Seamless);
+
+    if backend == ModelBackend::CustomSidecar && script_override.is_none() {
+        return Err(CoreError::Model(format!(
+            "model `{}` uses the custom_sidecar backend but no sidecar script is configured;              set ATHANSCRIBE_SIDECAR_SCRIPT to a script that implements the AthanScribe JSON protocol",
             model.name
-        ))
-    })?;
+        )));
+    }
 
     let program = std::env::var("ATHANSCRIBE_PYTHON")
         .ok()
         .filter(|value| !value.trim().is_empty())
         .unwrap_or_else(|| "python3".to_string());
-    let script = std::env::var("ATHANSCRIBE_SIDECAR_SCRIPT")
-        .ok()
-        .filter(|value| !value.trim().is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| sidecar_script.to_path_buf());
-    let backend = model
-        .backend
-        .map(|backend| backend.as_str())
-        .unwrap_or("seamless");
+    let script = script_override.unwrap_or_else(|| sidecar_script.to_path_buf());
 
-    let transcriber = PythonSidecarTranscriber::new(program, script)
-        .with_model_path(PathBuf::from(model_path))
+    let mut transcriber = PythonSidecarTranscriber::new(program, script)
         .with_arg("--backend")
-        .with_arg(backend);
+        .with_arg(backend.as_str());
+    transcriber = match model.source_kind {
+        ModelSourceKind::HfRepo => transcriber.with_model_reference(model_path),
+        _ => transcriber.with_model_path(PathBuf::from(model_path)),
+    };
+    if let Some(vocab_path) = model
+        .vocab_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|path| !path.is_empty())
+    {
+        transcriber = transcriber.with_vocab_path(vocab_path);
+    }
+    if let Some(extra_args) = model.extra_args.as_deref() {
+        for arg in parse_extra_args(extra_args) {
+            transcriber = transcriber.with_arg(arg);
+        }
+    }
+
     transcriber.check_available().await?;
     Ok(Box::new(transcriber))
 }
@@ -350,6 +378,22 @@ pub fn detect_myanmar_encoding(text: String) -> String {
 #[tauri::command]
 pub fn list_models(state: tauri::State<'_, AppState>) -> Result<Vec<ModelMetadata>, String> {
     state.db_op(|db| db.list_models())
+}
+
+#[tauri::command]
+pub fn register_custom_model(
+    state: tauri::State<'_, AppState>,
+    spec: CustomModelSpec,
+) -> Result<ModelMetadata, String> {
+    state.db_op(|db| register_custom_model_core(db, &spec))
+}
+
+#[tauri::command]
+pub fn remove_custom_model(
+    state: tauri::State<'_, AppState>,
+    model_id: String,
+) -> Result<bool, String> {
+    state.db_op(|db| remove_custom_model_core(db, &model_id))
 }
 
 #[tauri::command]

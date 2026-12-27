@@ -35,13 +35,15 @@ pub use merge::{
     merge_segments,
 };
 pub use models::{
-    AudioChunk, JobStatus, ModelBackend, ModelMetadata, RunStatus, TranscriptSegment,
-    TranscriptionJob, TranscriptionRun, new_id, now_ms,
+    AudioChunk, JobStatus, ModelBackend, ModelMetadata, ModelSourceKind, RunStatus,
+    TranscriptSegment, TranscriptionJob, TranscriptionRun, new_id, now_ms,
 };
 pub use models_manager::{
-    DownloadProgress, DownloadProgressCallback, InstalledModel, ModelCatalogEntry, catalog,
-    download_and_install, download_model, file_sha256, find_model, install_model_from_reader,
-    mark_model_installed, register_catalog, sha256_hex, verify_installed_model,
+    CatalogFile, CatalogFileRole, CustomModelSpec, DownloadProgress, DownloadProgressCallback,
+    InstalledModel, ModelCatalogEntry, catalog, download_and_install, download_model, file_sha256,
+    find_model, install_model_from_reader, mark_model_installed, parse_extra_args,
+    register_catalog, register_custom_model, remove_custom_model, sha256_hex,
+    verify_installed_model,
 };
 pub use myanmar::{
     CleanupOptions, Encoding, clean_text, convert_text, detect_encoding, is_zawgyi,

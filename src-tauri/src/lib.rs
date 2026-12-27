@@ -29,6 +29,8 @@ pub fn run() {
             commands::convert_myanmar_text,
             commands::detect_myanmar_encoding,
             commands::list_models,
+            commands::register_custom_model,
+            commands::remove_custom_model,
             commands::download_model,
             commands::cancel_model_download,
             commands::probe_audio_file,

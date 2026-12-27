@@ -12,6 +12,7 @@ import TranscriptEditor from "./components/TranscriptEditor";
 import type {
   AppInfo,
   AudioProbe,
+  CustomModelSpec,
   DownloadProgress,
   JobTranscript,
   ModelMetadata,
@@ -257,6 +258,28 @@ export default function App() {
     void refreshModels();
   }, [refreshModels]);
 
+  const handleRegisterCustomModel = async (spec: CustomModelSpec): Promise<boolean> => {
+    try {
+      const model = await api.registerCustomModel(spec);
+      notify("success", `Registered custom model: ${model.name}`);
+      await refreshModels();
+      return true;
+    } catch (error) {
+      notify("error", `Could not register custom model: ${errorMessage(error)}`);
+      return false;
+    }
+  };
+
+  const handleRemoveCustomModel = async (modelId: string) => {
+    try {
+      await api.removeCustomModel(modelId);
+      notify("success", "Custom model removed.");
+      await refreshModels();
+    } catch (error) {
+      notify("error", `Could not remove custom model: ${errorMessage(error)}`);
+    }
+  };
+
   const handleDownloadModel = async (modelId: string) => {
     setDownloading((prev) => ({ ...prev, [modelId]: true }));
     setDownloadProgress((prev) => {
@@ -403,6 +426,9 @@ export default function App() {
             onDownload={(modelId) => void handleDownloadModel(modelId)}
             onCancel={(modelId) => void handleCancelDownload(modelId)}
             onRefresh={handleRefreshModels}
+            onRegisterCustom={handleRegisterCustomModel}
+            onRemoveCustom={(modelId) => void handleRemoveCustomModel(modelId)}
+            notify={notify}
           />
         )}
       </main>

@@ -5,9 +5,9 @@ AthanScribe's core never links ML runtimes. When a local model is selected the
 desktop app runs this script through `python3` for each 16 kHz mono WAV chunk:
 
     python3 athanscribe_sidecar.py \
-        --backend seamless|onnx|gguf \
+        --backend seamless|onnx|gguf|custom_sidecar \
         --audio chunk.wav --start-ms 0 --end-ms 60000 --language my \
-        --model /path/to/model
+        --model /path/to/model [--vocab /path/to/vocab.json] [extra args...]
 
 Protocol
 --------
@@ -58,13 +58,20 @@ def fail(message, code=2):
 
 def parse_args():
     parser = argparse.ArgumentParser(description="AthanScribe reference sidecar")
-    parser.add_argument("--backend", default="seamless", choices=["seamless", "onnx", "gguf"])
+    parser.add_argument(
+        "--backend",
+        default="seamless",
+        choices=["seamless", "onnx", "gguf", "custom_sidecar"],
+    )
     parser.add_argument("--audio", required=True)
     parser.add_argument("--model", required=True)
+    parser.add_argument("--vocab", default=None)
     parser.add_argument("--start-ms", type=int, default=0)
     parser.add_argument("--end-ms", type=int, default=0)
     parser.add_argument("--language", default="my")
-    return parser.parse_args()
+    args, extra = parser.parse_known_args()
+    args.extra_args = extra
+    return args
 
 
 def transcribe_seamless(args):
@@ -98,7 +105,72 @@ def transcribe_seamless(args):
     return [{"start_ms": args.start_ms, "end_ms": args.end_ms, "text": text.strip(), "speaker": None}]
 
 
+def load_ctc_vocab(path):
+    with open(path, encoding="utf-8") as handle:
+        raw = json.load(handle)
+    if isinstance(raw, dict):
+        tokens = {int(value): key for key, value in raw.items()}
+    elif isinstance(raw, list):
+        tokens = {index: token for index, token in enumerate(raw)}
+    else:
+        fail(f"Unsupported vocab.json format in `{path}`; expected a mapping of token -> id")
+    return tokens
+
+
+def transcribe_onnx_ctc(args):
+    """Greedy CTC decoding for ONNX exports with embedded log-mel features.
+
+    Input: 16 kHz mono float32 samples in -1..1 with shape [1, samples].
+    Output: per-frame syllable ids -> collapse repeats, drop blank 0, look up
+    in vocab.json, join tokens with spaces.
+    """
+    try:
+        import numpy as np
+        import onnxruntime as ort
+        import soundfile as sf
+    except ImportError as exc:
+        fail(
+            "ONNX CTC backend needs the optional packages `onnxruntime`, `numpy` "
+            f"and `soundfile` (pip install onnxruntime numpy soundfile): {exc}"
+        )
+
+    tokens = load_ctc_vocab(args.vocab)
+    audio, sample_rate = sf.read(args.audio, dtype="float32")
+    if sample_rate != 16_000:
+        fail(f"Expected 16 kHz mono audio, got {sample_rate} Hz")
+    if getattr(audio, "ndim", 1) > 1:
+        audio = audio.mean(axis=1)
+    if len(audio) < 8_000:  # upstream: clips under 0.5 s give an empty transcript
+        return []
+
+    try:
+        session = ort.InferenceSession(args.model, providers=["CPUExecutionProvider"])
+        input_name = session.get_inputs()[0].name
+        logits = session.run(None, {input_name: audio.reshape(1, -1).astype(np.float32)})[0]
+    except Exception as exc:  # noqa: BLE001 - surfaced to the UI
+        fail(f"ONNX CTC inference failed with `{args.model}`: {exc}")
+
+    if logits.ndim == 3:
+        logits = logits[0]
+    ids = logits.argmax(axis=-1)
+
+    pieces = []
+    previous = -1
+    for idx in ids.tolist():
+        idx = int(idx)
+        if idx != previous:
+            if idx != 0:
+                token = str(tokens.get(idx, "")).strip()
+                if token and token not in ("<blank>", "<pad>", "<s>", "</s>"):
+                    pieces.append(token)
+            previous = idx
+    text = " ".join(pieces)
+    return [{"start_ms": args.start_ms, "end_ms": args.end_ms, "text": text, "speaker": None}]
+
+
 def transcribe_onnx(args):
+    if args.vocab:
+        return transcribe_onnx_ctc(args)
     try:
         from optimum.onnxruntime import ORTModelForSpeechSeq2Seq
         from transformers import AutoProcessor, pipeline
@@ -207,8 +279,14 @@ def main():
         segments = transcribe_seamless(args)
     elif args.backend == "onnx":
         segments = transcribe_onnx(args)
-    else:
+    elif args.backend == "gguf":
         segments = transcribe_gguf(args)
+    else:
+        fail(
+            "The reference sidecar has no built-in implementation for `--backend "
+            "custom_sidecar`. Point ATHANSCRIBE_SIDECAR_SCRIPT at your own script "
+            "that implements the AthanScribe JSON protocol."
+        )
     emit(segments)
 
 

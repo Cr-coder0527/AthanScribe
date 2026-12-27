@@ -5,6 +5,7 @@ import { open, save } from "@tauri-apps/plugin-dialog";
 import type {
   AppInfo,
   AudioProbe,
+  CustomModelSpec,
   Encoding,
   ExportFormat,
   ExportOptions,
@@ -44,6 +45,9 @@ export const api = {
   listModels: () => invoke<ModelMetadata[]>("list_models"),
   downloadModel: (modelId: string) => invoke<void>("download_model", { modelId }),
   cancelModelDownload: (modelId: string) => invoke<boolean>("cancel_model_download", { modelId }),
+  registerCustomModel: (spec: CustomModelSpec) =>
+    invoke<ModelMetadata>("register_custom_model", { spec }),
+  removeCustomModel: (modelId: string) => invoke<boolean>("remove_custom_model", { modelId }),
 
   // Audio probe & export
   probeAudioFile: (path: string) => invoke<AudioProbe>("probe_audio_file", { path }),
@@ -92,6 +96,41 @@ export const api = {
   pickSavePath: async (defaultName: string): Promise<string | null> => {
     const result = await save({ defaultPath: defaultName });
     return result ?? null;
+  },
+  pickModelFile: async (): Promise<string | null> => {
+    const result = await open({
+      multiple: false,
+      directory: false,
+      title: "Choose a local model file",
+      filters: [
+        {
+          name: "Model weights",
+          extensions: ["onnx", "gguf", "bin", "safetensors", "pt", "pth"],
+        },
+        { name: "All files", extensions: ["*"] },
+      ],
+    });
+    return Array.isArray(result) ? (result[0] ?? null) : (result ?? null);
+  },
+  pickModelDirectory: async (): Promise<string | null> => {
+    const result = await open({
+      multiple: false,
+      directory: true,
+      title: "Choose a local model folder",
+    });
+    return Array.isArray(result) ? (result[0] ?? null) : (result ?? null);
+  },
+  pickVocabFile: async (): Promise<string | null> => {
+    const result = await open({
+      multiple: false,
+      directory: false,
+      title: "Choose a vocabulary / tokenizer file",
+      filters: [
+        { name: "Vocabulary files", extensions: ["json", "txt", "model"] },
+        { name: "All files", extensions: ["*"] },
+      ],
+    });
+    return Array.isArray(result) ? (result[0] ?? null) : (result ?? null);
   },
 };
 

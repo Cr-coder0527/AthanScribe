@@ -88,6 +88,7 @@ export default function AudioDropzone({
             {installedModels.map((model) => (
               <option key={model.id} value={model.id}>
                 {model.name}
+                {model.source_kind !== "catalog" ? " (custom)" : ""}
               </option>
             ))}
           </select>

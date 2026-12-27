@@ -56,7 +56,8 @@ impl Transcriber for LocalModelRunner {
         match self.backend {
             ModelBackend::Gguf => "local-gguf-runner",
             ModelBackend::Onnx => "local-onnx-runner",
-            ModelBackend::PythonSidecar => "local-python-sidecar-runner",
+            ModelBackend::Seamless => "local-seamless-runner",
+            ModelBackend::CustomSidecar => "local-custom-sidecar-runner",
         }
     }
 
@@ -87,8 +88,13 @@ pub struct PythonSidecarTranscriber {
     pub program: String,
     /// Script implementing the sidecar protocol.
     pub script_path: PathBuf,
-    /// Installed local model file/directory passed via `--model`.
+    /// Installed local model file/directory (or Hugging Face repo id) passed
+    /// via `--model`.
     pub model_path: Option<PathBuf>,
+    /// Whether `model_path` must exist on the local filesystem.
+    pub require_local_model: bool,
+    /// Optional vocabulary/tokenizer file passed via `--vocab`.
+    pub vocab_path: Option<PathBuf>,
     /// Extra arguments appended to every invocation (e.g. `--backend onnx`).
     pub args: Vec<String>,
     /// Optional per-chunk timeout.
@@ -102,14 +108,31 @@ impl PythonSidecarTranscriber {
             program: program.into(),
             script_path: script_path.into(),
             model_path: None,
+            require_local_model: true,
+            vocab_path: None,
             args: Vec::new(),
             timeout: None,
         }
     }
 
-    /// Pass the installed local model path via `--model`.
+    /// Pass a local model file/directory via `--model`; it must exist on disk.
     pub fn with_model_path(mut self, model_path: impl Into<PathBuf>) -> Self {
         self.model_path = Some(model_path.into());
+        self.require_local_model = true;
+        self
+    }
+
+    /// Pass a model reference that the runtime resolves itself (for example a
+    /// Hugging Face `owner/repo` id) via `--model`.
+    pub fn with_model_reference(mut self, reference: impl Into<PathBuf>) -> Self {
+        self.model_path = Some(reference.into());
+        self.require_local_model = false;
+        self
+    }
+
+    /// Pass an optional vocabulary/tokenizer file via `--vocab`.
+    pub fn with_vocab_path(mut self, vocab_path: impl Into<PathBuf>) -> Self {
+        self.vocab_path = Some(vocab_path.into());
         self
     }
 
@@ -156,12 +179,22 @@ impl PythonSidecarTranscriber {
             )));
         }
 
-        if let Some(model_path) = &self.model_path
+        if self.require_local_model
+            && let Some(model_path) = &self.model_path
             && !model_path.exists()
         {
             return Err(CoreError::Model(format!(
                 "model file not found at `{}`; download the model again from the Models tab",
                 model_path.display()
+            )));
+        }
+
+        if let Some(vocab_path) = &self.vocab_path
+            && !vocab_path.is_file()
+        {
+            return Err(CoreError::Model(format!(
+                "vocabulary file not found at `{}`; download or re-register the model",
+                vocab_path.display()
             )));
         }
 
@@ -182,6 +215,9 @@ impl PythonSidecarTranscriber {
             .arg(&request.language);
         if let Some(model_path) = &self.model_path {
             command.arg("--model").arg(model_path);
+        }
+        if let Some(vocab_path) = &self.vocab_path {
+            command.arg("--vocab").arg(vocab_path);
         }
         command.args(&self.args);
         command
@@ -367,8 +403,9 @@ parser.add_argument("--start-ms", type=int, default=0)
 parser.add_argument("--end-ms", type=int, default=0)
 parser.add_argument("--language", default="my")
 parser.add_argument("--backend", default=None)
+parser.add_argument("--vocab", default=None)
 parser.add_argument("--mode", default="ok")
-args = parser.parse_args()
+args, extras = parser.parse_known_args()
 if args.mode == "fail":
     sys.stderr.write("faster-whisper is not installed")
     sys.exit(3)
@@ -378,7 +415,7 @@ if args.mode == "garbage":
 segments = [{
     "start_ms": args.start_ms + 500,
     "end_ms": args.start_ms + 2500,
-    "text": "မင်္ဂလာပါ chunk " + str(args.start_ms),
+    "text": "မင်္ဂလာပါ chunk " + str(args.start_ms) + " vocab=" + str(args.vocab) + " extras=" + ",".join(extras),
     "speaker": None,
 }]
 json.dump({"segments": segments}, sys.stdout, ensure_ascii=False)
@@ -413,7 +450,7 @@ sys.stdout.write("\n")
         assert_eq!(result.segments.len(), 1);
         assert_eq!(result.segments[0].start_ms, 58_500);
         assert_eq!(result.segments[0].end_ms, 60_500);
-        assert_eq!(result.segments[0].text, "မင်္ဂလာပါ chunk 58000");
+        assert!(result.segments[0].text.starts_with("မင်္ဂလာပါ chunk 58000"));
         assert!(result.segments[0].speaker.is_none());
 
         // Script-side failure surfaces stderr in the error message.
@@ -449,6 +486,48 @@ sys.stdout.write("\n")
             .await
             .expect_err("missing audio");
         assert!(matches!(err, CoreError::Asr(m) if m.contains("audio chunk not found")));
+    }
+
+    #[tokio::test]
+    async fn sidecar_forwards_vocab_extra_args_and_allows_model_references() {
+        if !has_python() {
+            eprintln!("skipping: python3 not installed");
+            return;
+        }
+        let work = TempWorkDir::new("athanscribe-sidecar-vocab").expect("temp dir");
+        let audio = work.path().join("chunk.wav");
+        fs::write(&audio, b"RIFF").expect("audio");
+        let script = work.path().join("stub_sidecar.py");
+        fs::write(&script, STUB_SCRIPT).expect("script");
+        let vocab = work.path().join("vocab.json");
+        fs::write(&vocab, b"{}").expect("vocab");
+
+        // Hub-style model reference need not exist locally; vocab and extra
+        // args must reach the script.
+        let transcriber = PythonSidecarTranscriber::new("python3", &script)
+            .with_model_reference("freococo/myanmar_asr")
+            .with_vocab_path(&vocab)
+            .with_arg("--backend")
+            .with_arg("onnx")
+            .with_arg("--custom-flag")
+            .with_arg("value");
+        transcriber.check_available().await.expect("available");
+        let result = transcriber
+            .transcribe(&request(&audio, 0))
+            .await
+            .expect("output");
+        let text = &result.segments[0].text;
+        assert!(text.contains(&format!("vocab={}", vocab.display())), "{text}");
+        assert!(text.contains("extras=--custom-flag,value"), "{text}");
+
+        // Missing vocabulary file is reported clearly.
+        let missing_vocab = PythonSidecarTranscriber::new("python3", &script)
+            .with_vocab_path(work.path().join("missing-vocab.json"));
+        let err = missing_vocab
+            .transcribe(&request(&audio, 0))
+            .await
+            .expect_err("missing vocab");
+        assert!(matches!(err, CoreError::Model(m) if m.contains("vocabulary file not found")));
     }
 
     #[tokio::test]

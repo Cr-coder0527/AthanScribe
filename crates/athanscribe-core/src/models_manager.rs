@@ -1,21 +1,24 @@
-//! Curated open-source Burmese ASR model catalog and streaming downloader.
+//! Curated open-source Burmese ASR model catalog, multi-file streaming
+//! downloader and bring-your-own (custom) model registration.
 //!
 //! # Catalog hygiene
 //!
-//! The catalog is static metadata (ids, licenses, approximate sizes, backend,
-//! URLs). **Download URLs, sizes and file names are placeholders** chosen as
-//! catalog defaults: verify them against upstream releases before relying on
-//! them, and update `catalog()` when the hosting location changes.
-//! `sha256` is `None` where the upstream project does not publish a checksum;
-//! every download still computes the actual SHA-256 and stores it in the
-//! `models` table, and [`verify_installed_model`] re-checks installed files
-//! against that digest before a transcription run.
+//! - Entries whose sizes, URLs or checksums are unverified placeholders say so
+//!   in their description and use `sha256: None` where upstream publishes none.
+//! - Verified entries list every file with exact size and SHA-256:
+//!   `thura2/freococo-myanmar-asr-onnx` (`freococo.onnx` 78,115,082 bytes,
+//!   sha256 `07f445eb…a3c`; `vocab.json` 60,989 bytes, sha256 `5154e188…e8e`).
+//! - `freococo/myanmar_asr` is a multi-file PyTorch reference entry; upstream
+//!   publishes no single-file checksum, so per-file `sha256` values are `None`
+//!   (never fabricated). Installs still compute and store the actual digest.
 //!
 //! # License notes
 //!
-//! - `omniasr-burmese-gguf`: CC BY-NC 4.0 (non-commercial only)
-//! - `whisper-small-myanmar-onnx`: Apache-2.0
-//! - `seamless-m4t-v2-large`: CC BY-NC 4.0 (non-commercial only)
+//! - `omniasr-burmese-gguf`: CC BY-NC 4.0 (non-commercial only, placeholder)
+//! - `whisper-small-myanmar-onnx`: Apache-2.0 (placeholder)
+//! - `seamless-m4t-v2-large`: CC BY-NC 4.0 (non-commercial only, placeholder)
+//! - `thura2/freococo-myanmar-asr-onnx`: Apache-2.0 (verified)
+//! - `freococo/myanmar_asr`: Apache-2.0 (verified)
 //!
 //! Licenses are recorded verbatim from upstream and surfaced in the Models
 //! tab; re-verify them before redistribution or commercial use.
@@ -31,12 +34,35 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use crate::audio::CancelToken;
 use crate::db::Database;
 use crate::error::{CoreError, Result};
-use crate::models::{ModelBackend, ModelMetadata, now_ms};
+use crate::models::{ModelBackend, ModelMetadata, ModelSourceKind, new_id, now_ms};
 
 /// Read/write buffer size for streaming downloads (64 KiB).
 const TRANSFER_BUFFER: usize = 64 * 1024;
 /// Minimum byte delta between progress callbacks.
 const PROGRESS_STEP_BYTES: u64 = 64 * 1024;
+
+/// Role of a file inside a catalog model entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CatalogFileRole {
+    /// Primary model weights (for example `.onnx`, `.gguf`, `.safetensors`).
+    Weights,
+    /// Vocabulary/tokenizer file (for example `vocab.json`).
+    Vocab,
+    /// Supporting file required by the runtime (configs, scripts).
+    Support,
+}
+
+/// One downloadable file of a catalog entry.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CatalogFile {
+    pub filename: String,
+    pub download_url: String,
+    pub size_bytes: u64,
+    /// Verified SHA-256 when upstream publishes one; `None` otherwise.
+    pub sha256: Option<String>,
+    pub role: CatalogFileRole,
+}
 
 /// One model in the curated catalog.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -49,18 +75,40 @@ pub struct ModelCatalogEntry {
     pub backend: ModelBackend,
     /// License of the model weights.
     pub license: String,
-    /// Approximate download size in bytes.
+    /// Total download size in bytes (sum of `files`).
     pub size_bytes: u64,
-    /// Expected SHA-256 hex digest, when upstream publishes one.
+    /// Verified SHA-256 of the primary weights file, when upstream publishes it.
     pub sha256: Option<String>,
-    /// Direct download URL for the model file.
+    /// Upstream repository/page URL (also where placeholder files will live).
     pub download_url: String,
-    /// File name written under the models directory.
+    /// File name of the primary weights file.
     pub filename: String,
+    /// File name of the vocabulary file, when the entry ships one.
+    pub vocab_filename: Option<String>,
+    /// All files fetched for this entry.
+    pub files: Vec<CatalogFile>,
     /// Target language code.
     pub language: String,
     /// Short description for the UI.
     pub description: String,
+    /// Extra behavior notes (decoding, chunk constraints, runtime setup).
+    pub notes: Option<String>,
+}
+
+impl ModelCatalogEntry {
+    /// The primary weights file, if the entry defines one.
+    pub fn primary_file(&self) -> Option<&CatalogFile> {
+        self.files
+            .iter()
+            .find(|file| file.role == CatalogFileRole::Weights)
+    }
+
+    /// The vocabulary file, if the entry defines one.
+    pub fn vocab_file(&self) -> Option<&CatalogFile> {
+        self.files
+            .iter()
+            .find(|file| file.role == CatalogFileRole::Vocab)
+    }
 }
 
 /// Progress event emitted while downloading a model.
@@ -78,12 +126,34 @@ pub type DownloadProgressCallback<'a> = &'a (dyn Fn(DownloadProgress) + Send + S
 pub struct InstalledModel {
     /// Metadata ready to be persisted with [`mark_model_installed`].
     pub metadata: ModelMetadata,
-    /// Final path of the model file on disk.
+    /// Final path of the primary model file on disk.
     pub path: PathBuf,
-    /// Number of bytes written.
+    /// Number of bytes written across all files.
     pub downloaded_bytes: u64,
-    /// SHA-256 hex digest of the downloaded file.
+    /// SHA-256 hex digest of the primary model file.
     pub sha256: String,
+}
+
+/// User-supplied description of a custom (bring-your-own) model.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CustomModelSpec {
+    /// Display name shown in the engine picker.
+    pub name: String,
+    /// Execution backend.
+    pub backend: ModelBackend,
+    /// Where the weights live (local file, local directory or HF repo id).
+    pub source_kind: ModelSourceKind,
+    /// Local path or Hugging Face repo id (`owner/repo`).
+    pub model_path: String,
+    /// Optional vocabulary file (`vocab.json`, …).
+    #[serde(default)]
+    pub vocab_path: Option<String>,
+    /// Optional extra CLI arguments forwarded to the sidecar runtime.
+    #[serde(default)]
+    pub extra_args: Option<String>,
+    /// Optional language code (defaults to `my`).
+    #[serde(default)]
+    pub language: Option<String>,
 }
 
 static CATALOG: LazyLock<Vec<ModelCatalogEntry>> = LazyLock::new(|| {
@@ -95,10 +165,19 @@ static CATALOG: LazyLock<Vec<ModelCatalogEntry>> = LazyLock::new(|| {
             license: "CC BY-NC 4.0".to_string(),
             size_bytes: 1_100_000_000,
             sha256: None,
-            download_url: "https://huggingface.co/athanscribe/omniasr-burmese-gguf/resolve/main/omniasr-burmese-q4.gguf".to_string(),
+            download_url: "https://huggingface.co/athanscribe/omniasr-burmese-gguf".to_string(),
             filename: "omniasr-burmese-q4.gguf".to_string(),
+            vocab_filename: None,
+            files: vec![CatalogFile {
+                filename: "omniasr-burmese-q4.gguf".to_string(),
+                download_url: "https://huggingface.co/athanscribe/omniasr-burmese-gguf/resolve/main/omniasr-burmese-q4.gguf".to_string(),
+                size_bytes: 1_100_000_000,
+                sha256: None,
+                role: CatalogFileRole::Weights,
+            }],
             language: "my".to_string(),
-            description: "Fastest tier: quantized GGUF weights for quick drafts and long recordings on CPU.".to_string(),
+            description: "Fastest tier: quantized GGUF weights for quick drafts and long recordings on CPU. Catalog URL and size are placeholders — verify upstream before downloading.".to_string(),
+            notes: Some("Placeholder catalog entry: repository URL, file name and size are not yet verified against an upstream release.".to_string()),
         },
         ModelCatalogEntry {
             model_id: "whisper-small-myanmar-onnx".to_string(),
@@ -107,22 +186,142 @@ static CATALOG: LazyLock<Vec<ModelCatalogEntry>> = LazyLock::new(|| {
             license: "Apache-2.0".to_string(),
             size_bytes: 480_000_000,
             sha256: None,
-            download_url: "https://huggingface.co/athanscribe/whisper-small-myanmar-onnx/resolve/main/whisper-small-myanmar.onnx".to_string(),
+            download_url: "https://huggingface.co/athanscribe/whisper-small-myanmar-onnx".to_string(),
             filename: "whisper-small-myanmar.onnx".to_string(),
+            vocab_filename: None,
+            files: vec![CatalogFile {
+                filename: "whisper-small-myanmar.onnx".to_string(),
+                download_url: "https://huggingface.co/athanscribe/whisper-small-myanmar-onnx/resolve/main/whisper-small-myanmar.onnx".to_string(),
+                size_bytes: 480_000_000,
+                sha256: None,
+                role: CatalogFileRole::Weights,
+            }],
             language: "my".to_string(),
-            description: "Balanced tier: Whisper small fine-tuned for Burmese, exported to ONNX.".to_string(),
+            description: "Balanced tier: Whisper small fine-tuned for Burmese, exported to ONNX. Catalog URL and size are placeholders — verify upstream before downloading.".to_string(),
+            notes: Some("Placeholder catalog entry: repository URL, file name and size are not yet verified against an upstream release.".to_string()),
         },
         ModelCatalogEntry {
             model_id: "seamless-m4t-v2-large".to_string(),
             display_name: "SeamlessM4T v2 Large (high accuracy research tier)".to_string(),
-            backend: ModelBackend::PythonSidecar,
+            backend: ModelBackend::Seamless,
             license: "CC BY-NC 4.0".to_string(),
             size_bytes: 9_200_000_000,
             sha256: None,
-            download_url: "https://huggingface.co/facebook/seamless-m4t-v2-large/resolve/main/model.safetensors".to_string(),
-            filename: "seamless-m4t-v2-large.safetensors".to_string(),
+            download_url: "https://huggingface.co/facebook/seamless-m4t-v2-large".to_string(),
+            filename: "model.safetensors".to_string(),
+            vocab_filename: None,
+            files: vec![CatalogFile {
+                filename: "model.safetensors".to_string(),
+                download_url: "https://huggingface.co/facebook/seamless-m4t-v2-large/resolve/main/model.safetensors".to_string(),
+                size_bytes: 9_200_000_000,
+                sha256: None,
+                role: CatalogFileRole::Weights,
+            }],
             language: "my".to_string(),
-            description: "Highest accuracy research tier via the optional Python sidecar; multi-gigabyte download.".to_string(),
+            description: "Highest accuracy research tier via the optional Python sidecar; multi-gigabyte download. Catalog URL and size are placeholders — verify upstream before downloading.".to_string(),
+            notes: Some("Placeholder catalog entry: repository URL, file name and size are not yet verified. The upstream repository has several files; only the weights file is listed here.".to_string()),
+        },
+        ModelCatalogEntry {
+            model_id: "thura2/freococo-myanmar-asr-onnx".to_string(),
+            display_name: "Freococo Myanmar ASR (ONNX, verified)".to_string(),
+            backend: ModelBackend::Onnx,
+            license: "Apache-2.0".to_string(),
+            size_bytes: 78_176_071,
+            sha256: Some("07f445eb6fd7b558e3d59accd8bdbd579f4af13ef15cd2efb8d271eca0209a3c".to_string()),
+            download_url: "https://huggingface.co/thura2/freococo-myanmar-asr-onnx".to_string(),
+            filename: "freococo.onnx".to_string(),
+            vocab_filename: Some("vocab.json".to_string()),
+            files: vec![
+                CatalogFile {
+                    filename: "freococo.onnx".to_string(),
+                    download_url: "https://huggingface.co/thura2/freococo-myanmar-asr-onnx/resolve/main/freococo.onnx".to_string(),
+                    size_bytes: 78_115_082,
+                    sha256: Some("07f445eb6fd7b558e3d59accd8bdbd579f4af13ef15cd2efb8d271eca0209a3c".to_string()),
+                    role: CatalogFileRole::Weights,
+                },
+                CatalogFile {
+                    filename: "vocab.json".to_string(),
+                    download_url: "https://huggingface.co/thura2/freococo-myanmar-asr-onnx/resolve/main/vocab.json".to_string(),
+                    size_bytes: 60_989,
+                    sha256: Some("5154e188dec1e665f0d6411f003ba91bbdf62757f45c5188f39d018e058a4e8e".to_string()),
+                    role: CatalogFileRole::Vocab,
+                },
+            ],
+            language: "my".to_string(),
+            description: "Verified ONNX export of freococo/myanmar_asr: 23.8M-parameter Conformer CTC model with a 2,566-token Burmese syllable vocabulary (Apache-2.0). Runs locally through the sidecar's ONNX CTC backend.".to_string(),
+            notes: Some("Greedy CTC syllable output: the ONNX graph takes 16 kHz mono float32 samples in -1..1 as [1, samples] (log-mel front end is inside the graph) and emits per-frame syllable ids. Decode by collapsing repeated ids, dropping blank id 0, then looking each id up in vocab.json. Clips shorter than 0.5 s produce an empty transcript, so keep chunk lengths at >= 0.5 s (the default 60 s chunks with 2 s overlap are fine).".to_string()),
+        },
+        ModelCatalogEntry {
+            model_id: "freococo/myanmar_asr".to_string(),
+            display_name: "Freococo Myanmar ASR (PyTorch reference, sidecar)".to_string(),
+            backend: ModelBackend::CustomSidecar,
+            license: "Apache-2.0".to_string(),
+            size_bytes: 95_140_016,
+            sha256: None,
+            download_url: "https://huggingface.co/freococo/myanmar_asr".to_string(),
+            filename: "model.safetensors".to_string(),
+            vocab_filename: Some("vocab.json".to_string()),
+            files: vec![
+                CatalogFile {
+                    filename: "model.safetensors".to_string(),
+                    download_url: "https://huggingface.co/freococo/myanmar_asr/resolve/main/model.safetensors".to_string(),
+                    size_bytes: 95_056_552,
+                    sha256: None,
+                    role: CatalogFileRole::Weights,
+                },
+                CatalogFile {
+                    filename: "config.json".to_string(),
+                    download_url: "https://huggingface.co/freococo/myanmar_asr/resolve/main/config.json".to_string(),
+                    size_bytes: 547,
+                    sha256: None,
+                    role: CatalogFileRole::Support,
+                },
+                CatalogFile {
+                    filename: "preprocessor_config.json".to_string(),
+                    download_url: "https://huggingface.co/freococo/myanmar_asr/resolve/main/preprocessor_config.json".to_string(),
+                    size_bytes: 264,
+                    sha256: None,
+                    role: CatalogFileRole::Support,
+                },
+                CatalogFile {
+                    filename: "cmvn.json".to_string(),
+                    download_url: "https://huggingface.co/freococo/myanmar_asr/resolve/main/cmvn.json".to_string(),
+                    size_bytes: 3_845,
+                    sha256: None,
+                    role: CatalogFileRole::Support,
+                },
+                CatalogFile {
+                    filename: "vocab.json".to_string(),
+                    download_url: "https://huggingface.co/freococo/myanmar_asr/resolve/main/vocab.json".to_string(),
+                    size_bytes: 60_989,
+                    sha256: None,
+                    role: CatalogFileRole::Vocab,
+                },
+                CatalogFile {
+                    filename: "model.py".to_string(),
+                    download_url: "https://huggingface.co/freococo/myanmar_asr/resolve/main/model.py".to_string(),
+                    size_bytes: 12_006,
+                    sha256: None,
+                    role: CatalogFileRole::Support,
+                },
+                CatalogFile {
+                    filename: "transcribe.py".to_string(),
+                    download_url: "https://huggingface.co/freococo/myanmar_asr/resolve/main/transcribe.py".to_string(),
+                    size_bytes: 5_741,
+                    sha256: None,
+                    role: CatalogFileRole::Support,
+                },
+                CatalogFile {
+                    filename: "requirements.txt".to_string(),
+                    download_url: "https://huggingface.co/freococo/myanmar_asr/resolve/main/requirements.txt".to_string(),
+                    size_bytes: 72,
+                    sha256: None,
+                    role: CatalogFileRole::Support,
+                },
+            ],
+            language: "my".to_string(),
+            description: "Multi-file PyTorch reference entry for freococo/myanmar_asr: 23.8M-parameter Conformer CTC trained from scratch on 1.66M Burmese utterances (Apache-2.0, 9.42% held-out SER). Ships weights, configs, vocab and the upstream transcribe.py/model.py for use with a custom sidecar.".to_string(),
+            notes: Some("Reference/sidecar entry: upstream publishes no single-file SHA-256, so per-file checksums are omitted (not fabricated) and verified at install time. Run it by pointing ATHANSCRIBE_SIDECAR_SCRIPT at a wrapper around the bundled transcribe.py/model.py with backend custom_sidecar. A larger training checkpoint (checkpoints/best_ser.pt, 285,607,057 bytes) is not included in this file list.".to_string()),
         },
     ]
 });
@@ -160,11 +359,40 @@ fn check_cancelled(cancel: Option<&CancelToken>) -> Result<()> {
     }
 }
 
-/// Builds the final path plus a sibling `.part` path used during download.
+/// Directory name for an installed model under the models directory.
+fn model_dir_name(model_id: &str) -> String {
+    let slug: String = model_id
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    let trimmed = slug.trim_matches('-');
+    if trimmed.is_empty() {
+        "model".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
 fn part_path_for(final_path: &Path) -> PathBuf {
     let mut part = final_path.as_os_str().to_os_string();
     part.push(".part");
     PathBuf::from(part)
+}
+
+/// Builds the final path plus a sibling `.part` path used during download.
+fn validate_filename(filename: &str) -> Result<()> {
+    if filename.is_empty() || filename.contains("..") || Path::new(filename).is_absolute() {
+        return Err(CoreError::InvalidConfig(format!(
+            "unsafe catalog file name `{filename}`"
+        )));
+    }
+    Ok(())
 }
 
 /// Compute the lowercase hex SHA-256 of a file on disk (streamed).
@@ -182,41 +410,49 @@ pub async fn file_sha256(path: &Path) -> Result<String> {
     Ok(digest_hex(hasher.finalize()))
 }
 
-/// Validate that a model record is installed, its file exists, and (when a
-/// digest is recorded) its SHA-256 still matches.
-///
-/// Errors carry actionable messages so the UI can tell the user what to fix.
-pub async fn verify_installed_model(metadata: &ModelMetadata) -> Result<()> {
-    if !metadata.installed {
-        return Err(CoreError::Model(format!(
-            "model `{}` is not installed yet; download it from the Models tab",
-            metadata.name
-        )));
+struct ProgressTracker {
+    downloaded: u64,
+    total: Option<u64>,
+    last_emit: u64,
+    emitted: bool,
+}
+
+impl ProgressTracker {
+    fn new(total: Option<u64>) -> Self {
+        Self {
+            downloaded: 0,
+            total,
+            last_emit: 0,
+            emitted: false,
+        }
     }
-    let Some(path) = metadata.path.as_deref() else {
-        return Err(CoreError::Model(format!(
-            "model `{}` has no local path recorded; re-download it from the Models tab",
-            metadata.name
-        )));
-    };
-    let path = Path::new(path);
-    if !path.is_file() {
-        return Err(CoreError::Model(format!(
-            "model file for `{}` is missing at `{}`; download it again from the Models tab",
-            metadata.name,
-            path.display()
-        )));
-    }
-    if let Some(expected) = metadata.sha256.as_deref().filter(|sha| !sha.is_empty()) {
-        let actual = file_sha256(path).await?;
-        if !expected.eq_ignore_ascii_case(&actual) {
-            return Err(CoreError::ChecksumMismatch {
-                expected: expected.to_string(),
-                actual,
+
+    fn emit(&mut self, on_progress: Option<DownloadProgressCallback<'_>>, force: bool) {
+        let Some(callback) = on_progress else {
+            return;
+        };
+        let should_emit = !self.emitted
+            || force
+            || self.downloaded.saturating_sub(self.last_emit) >= PROGRESS_STEP_BYTES;
+        if should_emit {
+            self.emitted = true;
+            self.last_emit = self.downloaded;
+            callback(DownloadProgress {
+                downloaded_bytes: self.downloaded,
+                total_bytes: self.total,
             });
         }
     }
-    Ok(())
+
+    fn advance(
+        &mut self,
+        bytes: u64,
+        on_progress: Option<DownloadProgressCallback<'_>>,
+        force: bool,
+    ) {
+        self.downloaded += bytes;
+        self.emit(on_progress, force);
+    }
 }
 
 struct PartWriter {
@@ -225,13 +461,10 @@ struct PartWriter {
     final_path: PathBuf,
     hasher: Sha256,
     downloaded: u64,
-    total: Option<u64>,
-    last_emit: u64,
-    emitted_any: bool,
 }
 
 impl PartWriter {
-    async fn create(final_path: PathBuf, total: Option<u64>) -> Result<Self> {
+    async fn create(final_path: PathBuf) -> Result<Self> {
         if let Some(parent) = final_path.parent() {
             tokio::fs::create_dir_all(parent).await?;
         }
@@ -243,38 +476,13 @@ impl PartWriter {
             final_path,
             hasher: Sha256::new(),
             downloaded: 0,
-            total,
-            last_emit: 0,
-            emitted_any: false,
         })
     }
 
-    fn emit(&mut self, on_progress: Option<DownloadProgressCallback<'_>>, force: bool) {
-        let Some(callback) = on_progress else {
-            return;
-        };
-        let should_emit = !self.emitted_any
-            || force
-            || self.downloaded.saturating_sub(self.last_emit) >= PROGRESS_STEP_BYTES;
-        if should_emit {
-            self.emitted_any = true;
-            self.last_emit = self.downloaded;
-            callback(DownloadProgress {
-                downloaded_bytes: self.downloaded,
-                total_bytes: self.total,
-            });
-        }
-    }
-
-    async fn write_chunk(
-        &mut self,
-        chunk: &[u8],
-        on_progress: Option<DownloadProgressCallback<'_>>,
-    ) -> Result<()> {
+    async fn write_chunk(&mut self, chunk: &[u8]) -> Result<()> {
         self.file.write_all(chunk).await?;
         self.hasher.update(chunk);
         self.downloaded += chunk.len() as u64;
-        self.emit(on_progress, false);
         Ok(())
     }
 
@@ -286,20 +494,13 @@ impl PartWriter {
         let _ = tokio::fs::remove_file(&part_path).await;
     }
 
-    async fn finish(
-        self,
-        expected_sha: Option<&str>,
-        on_progress: Option<DownloadProgressCallback<'_>>,
-    ) -> Result<(PathBuf, String, u64)> {
+    async fn finish(self, expected_sha: Option<&str>) -> Result<(PathBuf, String, u64)> {
         let PartWriter {
             mut file,
             part_path,
             final_path,
             hasher,
             downloaded,
-            total,
-            last_emit,
-            emitted_any,
         } = self;
 
         file.flush().await?;
@@ -307,15 +508,6 @@ impl PartWriter {
         drop(file);
 
         let actual = digest_hex(hasher.finalize());
-
-        if let Some(callback) = on_progress
-            && (!emitted_any || downloaded != last_emit)
-        {
-            callback(DownloadProgress {
-                downloaded_bytes: downloaded,
-                total_bytes: total,
-            });
-        }
 
         if let Some(expected) = expected_sha
             && !expected.eq_ignore_ascii_case(&actual)
@@ -332,39 +524,38 @@ impl PartWriter {
     }
 }
 
-fn installed_model(
+fn installed_metadata(
     entry: &ModelCatalogEntry,
-    path: PathBuf,
+    primary_path: &Path,
+    vocab_path: Option<&Path>,
     sha256: String,
-    downloaded_bytes: u64,
-) -> InstalledModel {
-    let metadata = ModelMetadata {
+) -> ModelMetadata {
+    ModelMetadata {
         id: entry.model_id.clone(),
         name: entry.display_name.clone(),
         language: entry.language.clone(),
         version: None,
-        path: Some(path.to_string_lossy().to_string()),
+        source_kind: ModelSourceKind::Catalog,
+        model_path: Some(primary_path.to_string_lossy().to_string()),
+        vocab_path: vocab_path.map(|path| path.to_string_lossy().to_string()),
+        extra_args: None,
         description: Some(entry.description.clone()),
         backend: Some(entry.backend),
         license: Some(entry.license.clone()),
         size_bytes: Some(entry.size_bytes),
-        sha256: Some(sha256.clone()),
+        sha256: Some(sha256),
         installed: true,
         created_at: now_ms(),
-    };
-    InstalledModel {
-        metadata,
-        path,
-        downloaded_bytes,
-        sha256,
     }
 }
 
-/// Stream `reader` into `<dest_dir>/<filename>.part`, verify the checksum and
-/// atomically rename to `<dest_dir>/<filename>`.
+/// Stream `reader` into a catalog entry's primary file under
+/// `<dest_dir>/<model>/<filename>.part`, verify the checksum and atomically
+/// rename to the final name.
 ///
-/// On checksum mismatch or cancellation the `.part` file is removed. `total_bytes`
-/// is only used for progress reporting.
+/// Only single-file catalog entries are supported here (tests and simple
+/// readers); use [`download_model`] for multi-file entries. On checksum
+/// mismatch or cancellation the `.part` file is removed.
 pub async fn install_model_from_reader<R>(
     entry: &ModelCatalogEntry,
     dest_dir: &Path,
@@ -376,11 +567,26 @@ pub async fn install_model_from_reader<R>(
 where
     R: AsyncRead + Unpin,
 {
+    if entry.files.len() != 1 {
+        return Err(CoreError::Model(format!(
+            "`{}` has {} files; use download_model for multi-file entries",
+            entry.model_id,
+            entry.files.len()
+        )));
+    }
+    let primary = entry.primary_file().ok_or_else(|| {
+        CoreError::Model(format!("`{}` has no weights file", entry.model_id))
+    })?;
+    validate_filename(&primary.filename)?;
+
     check_cancelled(cancel)?;
 
-    let final_path = dest_dir.join(&entry.filename);
-    let mut writer = PartWriter::create(final_path, total_bytes).await?;
-    writer.emit(on_progress, false);
+    let final_path = dest_dir
+        .join(model_dir_name(&entry.model_id))
+        .join(&primary.filename);
+    let mut writer = PartWriter::create(final_path).await?;
+    let mut tracker = ProgressTracker::new(total_bytes);
+    tracker.emit(on_progress, true);
     let mut buffer = vec![0u8; TRANSFER_BUFFER];
 
     loop {
@@ -412,20 +618,32 @@ where
         if bytes_read == 0 {
             break;
         }
-        if let Err(err) = writer.write_chunk(&buffer[..bytes_read], on_progress).await {
+        if let Err(err) = writer.write_chunk(&buffer[..bytes_read]).await {
             writer.abort().await;
             return Err(err);
         }
+        tracker.advance(bytes_read as u64, on_progress, false);
     }
 
-    let (path, actual_sha, downloaded) = writer
-        .finish(entry.sha256.as_deref(), on_progress)
-        .await?;
-    Ok(installed_model(entry, path, actual_sha, downloaded))
+    let (path, actual_sha, downloaded) = match writer.finish(primary.sha256.as_deref()).await {
+        Ok(result) => result,
+        Err(err) => return Err(err),
+    };
+    tracker.emit(on_progress, true);
+    let metadata = installed_metadata(entry, &path, None, actual_sha.clone());
+    Ok(InstalledModel {
+        metadata,
+        path,
+        downloaded_bytes: downloaded,
+        sha256: actual_sha,
+    })
 }
 
-/// Download `entry` over HTTP(S), streaming to a `.part` file, verifying the
-/// checksum and renaming atomically on completion.
+/// Download every file of `entry` over HTTP(S), streaming each to a `.part`
+/// file, verifying per-file checksums and renaming atomically.
+///
+/// Files are installed under `<dest_dir>/<model>/`. On any failure the files
+/// already installed for this entry and all `.part` temp files are removed.
 pub async fn download_model(
     entry: &ModelCatalogEntry,
     dest_dir: &Path,
@@ -434,76 +652,163 @@ pub async fn download_model(
 ) -> Result<InstalledModel> {
     check_cancelled(cancel)?;
 
+    entry
+        .primary_file()
+        .ok_or_else(|| CoreError::Model(format!("`{}` has no weights file", entry.model_id)))?;
+    if entry.files.is_empty() {
+        return Err(CoreError::Model(format!(
+            "`{}` lists no downloadable files",
+            entry.model_id
+        )));
+    }
+    for file in &entry.files {
+        validate_filename(&file.filename)?;
+    }
+
     let client = reqwest::Client::builder()
         .build()
         .map_err(|err| CoreError::Network(err.to_string()))?;
-    let mut response = client
-        .get(&entry.download_url)
-        .send()
-        .await
-        .map_err(|err| CoreError::Network(err.to_string()))?;
-    if !response.status().is_success() {
-        return Err(CoreError::Network(format!(
-            "download of `{}` failed with HTTP {}",
-            entry.model_id,
-            response.status()
-        )));
-    }
 
-    let total = response.content_length();
-    let final_path = dest_dir.join(&entry.filename);
-    let mut writer = PartWriter::create(final_path, total).await?;
-    writer.emit(on_progress, false);
+    let declared_total: u64 = entry.files.iter().map(|file| file.size_bytes).sum();
+    let total = if declared_total > 0 {
+        Some(declared_total)
+    } else {
+        None
+    };
+    let mut tracker = ProgressTracker::new(total);
+    tracker.emit(on_progress, true);
 
-    loop {
-        if let Some(token) = cancel
-            && token.is_cancelled()
-        {
-            writer.abort().await;
-            return Err(CoreError::Cancelled);
-        }
+    let model_dir = dest_dir.join(model_dir_name(&entry.model_id));
+    let mut installed_paths: Vec<PathBuf> = Vec::new();
+    let mut primary_path: Option<PathBuf> = None;
+    let mut primary_sha: Option<String> = None;
+    let mut vocab_path: Option<PathBuf> = None;
 
-        let next = match cancel {
-            Some(token) => tokio::select! {
-                result = response.chunk() => result,
-                _ = token.cancelled() => {
+    for file in &entry.files {
+        let final_path = model_dir.join(&file.filename);
+
+        let download_result: Result<(PathBuf, String, u64)> = async {
+            let mut response = client
+                .get(&file.download_url)
+                .send()
+                .await
+                .map_err(|err| {
+                    CoreError::Network(format!(
+                        "download of `{}` ({}) failed: {err}",
+                        entry.model_id, file.filename
+                    ))
+                })?;
+            if !response.status().is_success() {
+                return Err(CoreError::Network(format!(
+                    "download of `{}` ({}) failed with HTTP {}",
+                    entry.model_id,
+                    file.filename,
+                    response.status()
+                )));
+            }
+
+            let mut writer = PartWriter::create(final_path.clone()).await?;
+            loop {
+                if let Some(token) = cancel
+                    && token.is_cancelled()
+                {
                     writer.abort().await;
                     return Err(CoreError::Cancelled);
                 }
-            },
-            None => response.chunk().await,
-        };
-
-        let chunk = match next {
-            Ok(Some(chunk)) => chunk,
-            Ok(None) => break,
-            Err(err) => {
-                writer.abort().await;
-                return Err(CoreError::Network(err.to_string()));
+                let next = match cancel {
+                    Some(token) => tokio::select! {
+                        result = response.chunk() => result,
+                        _ = token.cancelled() => {
+                            writer.abort().await;
+                            return Err(CoreError::Cancelled);
+                        }
+                    },
+                    None => response.chunk().await,
+                };
+                let chunk = match next {
+                    Ok(Some(chunk)) => chunk,
+                    Ok(None) => break,
+                    Err(err) => {
+                        writer.abort().await;
+                        return Err(CoreError::Network(format!(
+                            "download of `{}` ({}) failed: {err}",
+                            entry.model_id, file.filename
+                        )));
+                    }
+                };
+                if let Err(err) = writer.write_chunk(&chunk).await {
+                    writer.abort().await;
+                    return Err(err);
+                }
+                tracker.advance(chunk.len() as u64, on_progress, false);
             }
-        };
 
-        if let Err(err) = writer.write_chunk(&chunk, on_progress).await {
-            writer.abort().await;
-            return Err(err);
+            writer.finish(file.sha256.as_deref()).await
+        }
+        .await;
+
+        match download_result {
+            Ok((path, sha, _bytes)) => {
+                if file.role == CatalogFileRole::Weights {
+                    primary_path = Some(path.clone());
+                    primary_sha = Some(sha);
+                } else if file.role == CatalogFileRole::Vocab {
+                    vocab_path = Some(path.clone());
+                }
+                installed_paths.push(path);
+            }
+            Err(err) => {
+                for path in &installed_paths {
+                    let _ = tokio::fs::remove_file(path).await;
+                }
+                if let Ok(mut entries) = std::fs::read_dir(&model_dir) {
+                    while let Some(entry) = entries.next().and_then(|e| e.ok()) {
+                        if entry.path().extension().is_some_and(|ext| ext == "part") {
+                            let _ = tokio::fs::remove_file(entry.path()).await;
+                        }
+                    }
+                }
+                return Err(err);
+            }
         }
     }
 
-    let (path, actual_sha, downloaded) = writer
-        .finish(entry.sha256.as_deref(), on_progress)
-        .await?;
-    Ok(installed_model(entry, path, actual_sha, downloaded))
+    let primary_path = primary_path.ok_or_else(|| {
+        CoreError::Model(format!(
+            "`{}` has no weights file to install",
+            entry.model_id
+        ))
+    })?;
+    let primary_sha = primary_sha.unwrap_or_default();
+    tracker.emit(on_progress, true);
+
+    let metadata = installed_metadata(entry, &primary_path, vocab_path.as_deref(), primary_sha.clone());
+    Ok(InstalledModel {
+        metadata,
+        path: primary_path,
+        downloaded_bytes: tracker.downloaded,
+        sha256: primary_sha,
+    })
 }
 
 /// Insert or refresh all catalog models in the SQLite `models` table.
 ///
-/// Existing install state (`installed`, `path`) is preserved.
+/// Existing install state (`installed`, `model_path`, `vocab_path`) is preserved.
 pub fn register_catalog(db: &Database) -> Result<()> {
     for entry in catalog() {
+        let sha256 = entry
+            .sha256
+            .clone()
+            .or_else(|| entry.primary_file().and_then(|file| file.sha256.clone()));
+        let description = match &entry.notes {
+            Some(notes) => format!("{} {}", entry.description, notes),
+            None => entry.description.clone(),
+        };
         db.connection().execute(
             "INSERT INTO models
-                (id, name, language, version, path, description, backend, license, size_bytes, sha256, installed, created_at)
-             VALUES (?1, ?2, ?3, NULL, NULL, ?4, ?5, ?6, ?7, ?8, 0, ?9)
+                (id, name, language, version, path, description, backend, license, size_bytes, sha256,
+                 installed, created_at, source_kind, model_path, vocab_path, extra_args)
+             VALUES (?1, ?2, ?3, NULL, NULL, ?4, ?5, ?6, ?7, ?8, 0, ?9, 'catalog', NULL, NULL, NULL)
              ON CONFLICT(id) DO UPDATE SET
                 name = excluded.name,
                 language = excluded.language,
@@ -516,11 +821,11 @@ pub fn register_catalog(db: &Database) -> Result<()> {
                 entry.model_id,
                 entry.display_name,
                 entry.language,
-                entry.description,
+                description,
                 entry.backend.as_str(),
                 entry.license,
                 entry.size_bytes as i64,
-                entry.sha256,
+                sha256,
                 now_ms(),
             ],
         )?;
@@ -547,6 +852,264 @@ pub async fn download_and_install(
     Ok(installed)
 }
 
+/// Validate that a model record is installed, its files exist, and (when a
+/// digest is recorded) its SHA-256 still matches.
+///
+/// `HfRepo` models are resolved by the sidecar runtime from the Hugging Face
+/// Hub/cache, so their `model_path` is an `owner/repo` id rather than a local
+/// path and is not checked on disk.
+pub async fn verify_installed_model(metadata: &ModelMetadata) -> Result<()> {
+    if !metadata.installed {
+        return Err(CoreError::Model(format!(
+            "model `{}` is not installed yet; download or register it from the Models tab",
+            metadata.name
+        )));
+    }
+    let model_path = metadata
+        .model_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|path| !path.is_empty())
+        .ok_or_else(|| {
+            CoreError::Model(format!(
+                "model `{}` has no model path recorded; download or re-register it from the Models tab",
+                metadata.name
+            ))
+        })?;
+
+    match metadata.source_kind {
+        ModelSourceKind::HfRepo => {
+            // Resolved by the runtime (Hugging Face Hub or local cache).
+            return Ok(());
+        }
+        ModelSourceKind::LocalFile => {
+            let path = Path::new(model_path);
+            if !path.is_file() {
+                return Err(CoreError::Model(format!(
+                    "local model file for `{}` is missing at `{}`; re-register or restore the file",
+                    metadata.name,
+                    path.display()
+                )));
+            }
+        }
+        ModelSourceKind::LocalDir => {
+            let path = Path::new(model_path);
+            if !path.is_dir() {
+                return Err(CoreError::Model(format!(
+                    "local model directory for `{}` is missing at `{}`; re-register or restore the folder",
+                    metadata.name,
+                    path.display()
+                )));
+            }
+        }
+        ModelSourceKind::Catalog => {
+            let path = Path::new(model_path);
+            if !path.exists() {
+                return Err(CoreError::Model(format!(
+                    "model file for `{}` is missing at `{}`; download it again from the Models tab",
+                    metadata.name,
+                    path.display()
+                )));
+            }
+        }
+    }
+
+    if let Some(vocab_path) = metadata
+        .vocab_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|path| !path.is_empty())
+        && !Path::new(vocab_path).is_file()
+    {
+        return Err(CoreError::Model(format!(
+            "vocabulary file for `{}` is missing at `{}`; download or re-register the model",
+            metadata.name, vocab_path
+        )));
+    }
+
+    if let Some(expected) = metadata.sha256.as_deref().filter(|sha| !sha.is_empty()) {
+        let path = Path::new(model_path);
+        if path.is_file() {
+            let actual = file_sha256(path).await?;
+            if !expected.eq_ignore_ascii_case(&actual) {
+                return Err(CoreError::ChecksumMismatch {
+                    expected: expected.to_string(),
+                    actual,
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Register a user-supplied (bring-your-own) model.
+///
+/// For `LocalFile` and `LocalDir` the path must exist on disk; for `HfRepo`
+/// the path is an `owner/repo` id resolved by the sidecar runtime when
+/// transcribing. Custom models are marked installed immediately.
+pub fn register_custom_model(db: &Database, spec: &CustomModelSpec) -> Result<ModelMetadata> {
+    let name = spec.name.trim();
+    if name.is_empty() {
+        return Err(CoreError::InvalidConfig(
+            "custom model name must not be empty".to_string(),
+        ));
+    }
+    if spec.source_kind == ModelSourceKind::Catalog {
+        return Err(CoreError::InvalidConfig(
+            "custom models must use local_file, local_dir or hf_repo as their source kind"
+                .to_string(),
+        ));
+    }
+
+    let model_path = spec.model_path.trim();
+    if model_path.is_empty() {
+        return Err(CoreError::InvalidConfig(
+            "custom model path must not be empty".to_string(),
+        ));
+    }
+
+    let mut size_bytes = None;
+    match spec.source_kind {
+        ModelSourceKind::LocalFile => {
+            let path = Path::new(model_path);
+            if !path.is_file() {
+                return Err(CoreError::Model(format!(
+                    "local model file not found at `{model_path}`"
+                )));
+            }
+            size_bytes = std::fs::metadata(path).ok().map(|meta| meta.len());
+        }
+        ModelSourceKind::LocalDir => {
+            let path = Path::new(model_path);
+            if !path.is_dir() {
+                return Err(CoreError::Model(format!(
+                    "local model directory not found at `{model_path}`"
+                )));
+            }
+        }
+        ModelSourceKind::HfRepo => {
+            let parts: Vec<&str> = model_path.split('/').collect();
+            if parts.len() != 2
+                || parts.iter().any(|part| part.is_empty())
+                || model_path.contains(char::is_whitespace)
+            {
+                return Err(CoreError::InvalidConfig(format!(
+                    "Hugging Face repo id must look like `owner/repo`, got `{model_path}`"
+                )));
+            }
+        }
+        ModelSourceKind::Catalog => unreachable!("guarded above"),
+    }
+
+    let vocab_path = spec
+        .vocab_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|path| !path.is_empty())
+        .map(str::to_string);
+    if let Some(vocab) = &vocab_path {
+        if spec.source_kind != ModelSourceKind::HfRepo && !Path::new(vocab).is_file() {
+            return Err(CoreError::Model(format!(
+                "vocabulary file not found at `{vocab}`"
+            )));
+        }
+    }
+
+    let extra_args = spec
+        .extra_args
+        .as_deref()
+        .map(str::trim)
+        .filter(|args| !args.is_empty())
+        .map(str::to_string);
+
+    let language = spec
+        .language
+        .as_deref()
+        .map(str::trim)
+        .filter(|lang| !lang.is_empty())
+        .unwrap_or("my")
+        .to_string();
+
+    let metadata = ModelMetadata {
+        id: format!("custom-{}", new_id()),
+        name: name.to_string(),
+        language,
+        version: None,
+        source_kind: spec.source_kind,
+        model_path: Some(model_path.to_string()),
+        vocab_path,
+        extra_args,
+        description: Some("User-registered local/hub model.".to_string()),
+        backend: Some(spec.backend),
+        license: Some("User-provided (check upstream license)".to_string()),
+        size_bytes,
+        sha256: None,
+        installed: true,
+        created_at: now_ms(),
+    };
+
+    db.save_model(&metadata)?;
+    Ok(metadata)
+}
+
+/// Remove a user-registered custom model.
+///
+/// Catalog rows are refused (their upstream definitions are managed by
+/// [`register_catalog`] and must never be deleted by custom-model removal).
+pub fn remove_custom_model(db: &Database, model_id: &str) -> Result<bool> {
+    let model = db.get_model(model_id)?;
+    if model.source_kind == ModelSourceKind::Catalog {
+        return Err(CoreError::Model(format!(
+            "`{model_id}` is a catalog model; only custom models can be removed"
+        )));
+    }
+    db.delete_model(model_id)
+}
+
+/// Split an `extra_args` string into arguments, honouring single/double quotes
+/// and backslash escapes (for example `--beam 5 --hotwords 'my words'`).
+pub fn parse_extra_args(input: &str) -> Vec<String> {
+    let mut args = Vec::new();
+    let mut current = String::new();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut has_token = false;
+    let mut chars = input.chars();
+
+    while let Some(c) = chars.next() {
+        match c {
+            '\'' if !in_double => {
+                in_single = !in_single;
+                has_token = true;
+            }
+            '"' if !in_single => {
+                in_double = !in_double;
+                has_token = true;
+            }
+            '\\' if !in_single => {
+                if let Some(next) = chars.next() {
+                    current.push(next);
+                    has_token = true;
+                }
+            }
+            c if c.is_whitespace() && !in_single && !in_double => {
+                if has_token {
+                    args.push(std::mem::take(&mut current));
+                    has_token = false;
+                }
+            }
+            c => {
+                current.push(c);
+                has_token = true;
+            }
+        }
+    }
+    if has_token {
+        args.push(current);
+    }
+    args
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -567,11 +1130,62 @@ mod tests {
             backend: ModelBackend::Gguf,
             license: "MIT".to_string(),
             size_bytes: bytes.len() as u64,
-            sha256,
+            sha256: sha256.clone(),
             download_url: url.to_string(),
             filename: "test-model.bin".to_string(),
+            vocab_filename: None,
+            files: vec![CatalogFile {
+                filename: "test-model.bin".to_string(),
+                download_url: url.to_string(),
+                size_bytes: bytes.len() as u64,
+                sha256,
+                role: CatalogFileRole::Weights,
+            }],
             language: "my".to_string(),
             description: "test entry".to_string(),
+            notes: None,
+        }
+    }
+
+    fn multi_file_entry(
+        weights: &[u8],
+        vocab: &[u8],
+        base_url: &str,
+        wrong_vocab_sha: bool,
+    ) -> ModelCatalogEntry {
+        ModelCatalogEntry {
+            model_id: "test-org/multi-model".to_string(),
+            display_name: "Multi Model".to_string(),
+            backend: ModelBackend::Onnx,
+            license: "Apache-2.0".to_string(),
+            size_bytes: (weights.len() + vocab.len()) as u64,
+            sha256: Some(sha256_hex(weights)),
+            download_url: base_url.to_string(),
+            filename: "weights.onnx".to_string(),
+            vocab_filename: Some("vocab.json".to_string()),
+            files: vec![
+                CatalogFile {
+                    filename: "weights.onnx".to_string(),
+                    download_url: format!("{base_url}/weights.onnx"),
+                    size_bytes: weights.len() as u64,
+                    sha256: Some(sha256_hex(weights)),
+                    role: CatalogFileRole::Weights,
+                },
+                CatalogFile {
+                    filename: "vocab.json".to_string(),
+                    download_url: format!("{base_url}/vocab.json"),
+                    size_bytes: vocab.len() as u64,
+                    sha256: Some(if wrong_vocab_sha {
+                        "0".repeat(64)
+                    } else {
+                        sha256_hex(vocab)
+                    }),
+                    role: CatalogFileRole::Vocab,
+                },
+            ],
+            language: "my".to_string(),
+            description: "multi-file test entry".to_string(),
+            notes: None,
         }
     }
 
@@ -586,13 +1200,67 @@ mod tests {
         (log, callback)
     }
 
+    async fn serve_files(files: Vec<(String, Vec<u8>)>) -> (std::net::SocketAddr, tokio::task::JoinHandle<()>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let handle = tokio::spawn(async move {
+            for _ in 0..files.len() {
+                let (mut socket, _) = match listener.accept().await {
+                    Ok(pair) => pair,
+                    Err(_) => break,
+                };
+                let mut request = vec![0u8; 4096];
+                let read = socket.read(&mut request).await.unwrap_or(0);
+                let request_text = String::from_utf8_lossy(&request[..read]).to_string();
+                let path = request_text
+                    .lines()
+                    .next()
+                    .and_then(|line| line.split_whitespace().nth(1))
+                    .unwrap_or("/")
+                    .to_string();
+                let body = files
+                    .iter()
+                    .find(|(name, _)| {
+                        path == format!("/{name}") || path == format!("/{}", name.trim_start_matches('/'))
+                    })
+                    .map(|(_, bytes)| bytes.clone());
+                let response = match body {
+                    Some(bytes) => {
+                        let header = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nContent-Type: application/octet-stream\r\nConnection: close\r\n\r\n",
+                            bytes.len()
+                        );
+                        let mut response = header.into_bytes();
+                        response.extend_from_slice(&bytes);
+                        response
+                    }
+                    None => b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec(),
+                };
+                let _ = socket.write_all(&response).await;
+                let _ = socket.flush().await;
+            }
+        });
+        (addr, handle)
+    }
+
     #[test]
-    fn catalog_contains_required_tiers_with_metadata() {
+    fn catalog_contains_required_tiers_and_verified_freococo_entries() {
         let entries = catalog();
-        assert_eq!(entries.len(), 3);
-        assert!(entries.iter().any(|e| e.backend == ModelBackend::Gguf));
-        assert!(entries.iter().any(|e| e.backend == ModelBackend::Onnx));
-        assert!(entries.iter().any(|e| e.backend == ModelBackend::PythonSidecar));
+        assert_eq!(entries.len(), 5);
+
+        let backends: Vec<ModelBackend> = entries.iter().map(|e| e.backend).collect();
+        for expected in [
+            ModelBackend::Gguf,
+            ModelBackend::Onnx,
+            ModelBackend::Seamless,
+            ModelBackend::CustomSidecar,
+        ] {
+            assert!(backends.contains(&expected), "missing backend {expected:?}");
+        }
 
         let mut ids: Vec<&str> = entries.iter().map(|e| e.model_id.as_str()).collect();
         ids.sort_unstable();
@@ -605,14 +1273,62 @@ mod tests {
             assert!(entry.download_url.starts_with("https://"));
             assert!(!entry.filename.is_empty());
             assert_eq!(entry.language, "my");
+            assert_eq!(
+                entry.files.iter().map(|f| f.size_bytes).sum::<u64>(),
+                entry.size_bytes,
+                "{} size_bytes must match its file sizes",
+                entry.model_id
+            );
+            assert_eq!(entry.files.iter().filter(|f| f.role == CatalogFileRole::Weights).count(), 1);
+            let primary = entry.primary_file().expect("primary file");
+            assert_eq!(primary.filename, entry.filename);
+            assert_eq!(primary.sha256, entry.sha256);
+            assert_eq!(
+                entry.vocab_file().map(|f| f.filename.as_str()),
+                entry.vocab_filename.as_deref()
+            );
+            for file in &entry.files {
+                assert!(file.download_url.starts_with("https://"));
+                if let Some(sha) = &file.sha256 {
+                    assert_eq!(sha.len(), 64, "{} sha256 length", file.filename);
+                }
+            }
         }
 
-        assert!(find_model("whisper-small-myanmar-onnx").is_some());
-        assert!(find_model("does-not-exist").is_none());
+        // Verified thura2 / freococo ONNX entry.
+        let onnx = find_model("thura2/freococo-myanmar-asr-onnx").expect("freococo onnx entry");
+        assert_eq!(onnx.backend, ModelBackend::Onnx);
+        assert_eq!(onnx.license, "Apache-2.0");
+        assert_eq!(onnx.size_bytes, 78_176_071);
+        let weights = onnx.primary_file().expect("weights");
+        assert_eq!(weights.filename, "freococo.onnx");
+        assert_eq!(weights.size_bytes, 78_115_082);
         assert_eq!(
-            find_model("seamless-m4t-v2-large").expect("entry").backend,
-            ModelBackend::PythonSidecar
+            weights.sha256.as_deref(),
+            Some("07f445eb6fd7b558e3d59accd8bdbd579f4af13ef15cd2efb8d271eca0209a3c")
         );
+        let vocab = onnx.vocab_file().expect("vocab");
+        assert_eq!(vocab.filename, "vocab.json");
+        assert_eq!(vocab.size_bytes, 60_989);
+        assert_eq!(
+            vocab.sha256.as_deref(),
+            Some("5154e188dec1e665f0d6411f003ba91bbdf62757f45c5188f39d018e058a4e8e")
+        );
+        let notes = onnx.notes.as_deref().unwrap_or("");
+        assert!(notes.contains("Greedy CTC"), "{notes}");
+        assert!(notes.contains("0.5 s"), "{notes}");
+
+        // Multi-file reference entry: no fabricated single-file checksum.
+        let reference = find_model("freococo/myanmar_asr").expect("freococo reference");
+        assert_eq!(reference.backend, ModelBackend::CustomSidecar);
+        assert_eq!(reference.license, "Apache-2.0");
+        assert_eq!(reference.sha256, None);
+        assert!(reference.files.len() >= 2);
+        assert!(reference.files.iter().all(|file| file.sha256.is_none()));
+        assert_eq!(reference.primary_file().expect("weights").filename, "model.safetensors");
+        assert_eq!(reference.vocab_file().expect("vocab").filename, "vocab.json");
+
+        assert!(find_model("does-not-exist").is_none());
     }
 
     #[test]
@@ -622,6 +1338,21 @@ mod tests {
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
         );
         assert_eq!(sha256_hex(b"").len(), 64);
+    }
+
+    #[test]
+    fn extra_args_are_split_with_quotes() {
+        assert!(parse_extra_args("").is_empty());
+        assert!(parse_extra_args("   ").is_empty());
+        assert_eq!(
+            parse_extra_args("--beam 5 --hotwords 'my words'"),
+            vec!["--beam", "5", "--hotwords", "my words"]
+        );
+        assert_eq!(
+            parse_extra_args("--flag \"quoted value\" --x=1"),
+            vec!["--flag", "quoted value", "--x=1"]
+        );
+        assert_eq!(parse_extra_args("--a\\ b"), vec!["--a b"]);
     }
 
     #[tokio::test]
@@ -643,19 +1374,22 @@ mod tests {
         .await
         .expect("install");
 
-        let expected_path = work.path().join("test-model.bin");
+        let expected_path = work.path().join("test-model").join("test-model.bin");
         assert_eq!(installed.path, expected_path);
         assert_eq!(installed.downloaded_bytes, bytes.len() as u64);
         assert_eq!(installed.sha256, sha256_hex(&bytes));
         assert_eq!(std::fs::read(&expected_path).expect("read"), bytes);
-
-        // The .part file is gone after the atomic rename.
-        assert!(!work.path().join("test-model.bin.part").exists());
+        assert!(!work.path().join("test-model").join("test-model.bin.part").exists());
 
         // Database metadata is fully populated.
         let meta = &installed.metadata;
         assert!(meta.installed);
-        assert_eq!(meta.path.as_deref(), Some(expected_path.to_string_lossy().as_ref()));
+        assert_eq!(meta.source_kind, ModelSourceKind::Catalog);
+        assert_eq!(
+            meta.model_path.as_deref(),
+            Some(expected_path.to_string_lossy().as_ref())
+        );
+        assert_eq!(meta.vocab_path, None);
         assert_eq!(meta.backend, Some(ModelBackend::Gguf));
         assert_eq!(meta.license.as_deref(), Some("MIT"));
         assert_eq!(meta.size_bytes, Some(bytes.len() as u64));
@@ -696,9 +1430,8 @@ mod tests {
             }
             other => panic!("unexpected error: {other:?}"),
         }
-        assert!(!work.path().join("test-model.bin").exists());
-        assert!(!work.path().join("test-model.bin.part").exists());
-        // Cleanup message mentions the mismatch clearly.
+        assert!(!work.path().join("test-model").join("test-model.bin").exists());
+        assert!(!work.path().join("test-model").join("test-model.bin.part").exists());
     }
 
     #[tokio::test]
@@ -727,34 +1460,15 @@ mod tests {
             .await
             .expect_err("cancelled");
         assert!(matches!(err, CoreError::Cancelled));
-        assert!(!work.path().join("test-model.bin").exists());
-        assert!(!work.path().join("test-model.bin.part").exists());
+        assert!(!work.path().join("test-model").join("test-model.bin").exists());
+        assert!(!work.path().join("test-model").join("test-model.bin.part").exists());
     }
 
     #[tokio::test]
     async fn http_download_streams_from_local_server() {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
         let work = TempWorkDir::new("athanscribe-http").expect("temp dir");
         let bytes = payload(150_000);
-        let body = bytes.clone();
-
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("bind");
-        let addr = listener.local_addr().expect("addr");
-        let server = tokio::spawn(async move {
-            let (mut socket, _) = listener.accept().await.expect("accept");
-            let mut request = vec![0u8; 1024];
-            let _ = socket.read(&mut request).await;
-            let header = format!(
-                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nContent-Type: application/octet-stream\r\nConnection: close\r\n\r\n",
-                body.len()
-            );
-            socket.write_all(header.as_bytes()).await.expect("header");
-            socket.write_all(&body).await.expect("body");
-            socket.flush().await.expect("flush");
-        });
+        let (addr, server) = serve_files(vec![("test-model.bin".to_string(), bytes.clone())]).await;
 
         let url = format!("http://127.0.0.1:{}/test-model.bin", addr.port());
         let entry = test_entry(&bytes, Some(sha256_hex(&bytes)), &url);
@@ -770,11 +1484,9 @@ mod tests {
         server.await.expect("server");
 
         assert_eq!(installed.downloaded_bytes, bytes.len() as u64);
-        assert_eq!(
-            std::fs::read(work.path().join("test-model.bin")).expect("read"),
-            bytes
-        );
-        assert!(!work.path().join("test-model.bin.part").exists());
+        let final_path = work.path().join("test-model").join("test-model.bin");
+        assert_eq!(std::fs::read(&final_path).expect("read"), bytes);
+        assert!(!work.path().join("test-model").join("test-model.bin.part").exists());
 
         let events = log.lock().expect("lock").clone();
         assert_eq!(
@@ -785,6 +1497,97 @@ mod tests {
             events.last().expect("last").downloaded_bytes,
             bytes.len() as u64
         );
+    }
+
+    #[tokio::test]
+    async fn multi_file_download_installs_weights_and_vocab_with_checksums() {
+        let work = TempWorkDir::new("athanscribe-multi").expect("temp dir");
+        let weights = payload(140_000);
+        let vocab = b"{\"0\": \"<blank>\", \"1\": \"ka\"}".to_vec();
+        let base_files = vec![
+            ("weights.onnx".to_string(), weights.clone()),
+            ("vocab.json".to_string(), vocab.clone()),
+        ];
+        let (addr, server) = serve_files(base_files).await;
+        let base_url = format!("http://127.0.0.1:{}", addr.port());
+        let entry = multi_file_entry(&weights, &vocab, &base_url, false);
+        let (log, callback) = progress_recorder();
+
+        let installed = tokio::time::timeout(
+            Duration::from_secs(20),
+            download_model(&entry, work.path(), None, Some(&callback)),
+        )
+        .await
+        .expect("timeout")
+        .expect("download");
+        server.await.expect("server");
+
+        let model_dir = work.path().join("test-org-multi-model");
+        let weights_path = model_dir.join("weights.onnx");
+        let vocab_path = model_dir.join("vocab.json");
+        assert_eq!(std::fs::read(&weights_path).expect("weights"), weights);
+        assert_eq!(std::fs::read(&vocab_path).expect("vocab"), vocab);
+        assert!(!weights_path.with_extension("onnx.part").exists());
+
+        let meta = &installed.metadata;
+        assert!(meta.installed);
+        assert_eq!(meta.backend, Some(ModelBackend::Onnx));
+        assert_eq!(
+            meta.model_path.as_deref(),
+            Some(weights_path.to_string_lossy().as_ref())
+        );
+        assert_eq!(
+            meta.vocab_path.as_deref(),
+            Some(vocab_path.to_string_lossy().as_ref())
+        );
+        assert_eq!(meta.sha256.as_deref(), Some(sha256_hex(&weights).as_str()));
+        assert_eq!(installed.downloaded_bytes, (weights.len() + vocab.len()) as u64);
+
+        // Progress covers all files and ends at the combined total.
+        let events = log.lock().expect("lock").clone();
+        assert!(events.len() >= 2);
+        assert_eq!(events.first().expect("first").downloaded_bytes, 0);
+        assert_eq!(
+            events.last().expect("last").downloaded_bytes,
+            (weights.len() + vocab.len()) as u64
+        );
+        assert!(events.windows(2).all(|pair| pair[0].downloaded_bytes <= pair[1].downloaded_bytes));
+
+        verify_installed_model(meta).await.expect("installed model verifies");
+    }
+
+    #[tokio::test]
+    async fn multi_file_checksum_mismatch_cleans_up_installed_files() {
+        let work = TempWorkDir::new("athanscribe-multi-bad").expect("temp dir");
+        let weights = payload(70_000);
+        let vocab = b"vocab bytes".to_vec();
+        let (addr, server) = serve_files(vec![
+            ("weights.onnx".to_string(), weights.clone()),
+            ("vocab.json".to_string(), vocab.clone()),
+        ])
+        .await;
+        let base_url = format!("http://127.0.0.1:{}", addr.port());
+        let entry = multi_file_entry(&weights, &vocab, &base_url, true);
+
+        let err = tokio::time::timeout(
+            Duration::from_secs(20),
+            download_model(&entry, work.path(), None, None),
+        )
+        .await
+        .expect("timeout")
+        .expect_err("checksum mismatch");
+        server.await.expect("server");
+
+        assert!(matches!(err, CoreError::ChecksumMismatch { .. }), "got {err:?}");
+        let model_dir = work.path().join("test-org-multi-model");
+        assert!(!model_dir.join("weights.onnx").exists());
+        assert!(!model_dir.join("vocab.json").exists());
+        if let Ok(entries) = std::fs::read_dir(&model_dir) {
+            assert!(
+                entries.flatten().all(|e| !e.path().to_string_lossy().ends_with(".part")),
+                "temp .part files must be cleaned up"
+            );
+        }
     }
 
     #[tokio::test]
@@ -811,7 +1614,7 @@ mod tests {
 
         // Missing file on disk.
         let mut missing = installed.metadata.clone();
-        missing.path = Some(
+        missing.model_path = Some(
             work.path()
                 .join("gone.bin")
                 .to_string_lossy()
@@ -830,6 +1633,19 @@ mod tests {
             .expect_err("not installed");
         assert!(matches!(err, CoreError::Model(message) if message.contains("not installed")));
 
+        // Missing vocabulary file is surfaced clearly.
+        let mut missing_vocab = installed.metadata.clone();
+        missing_vocab.vocab_path = Some(
+            work.path()
+                .join("missing-vocab.json")
+                .to_string_lossy()
+                .to_string(),
+        );
+        let err = verify_installed_model(&missing_vocab)
+            .await
+            .expect_err("missing vocab");
+        assert!(matches!(err, CoreError::Model(message) if message.contains("vocabulary file")));
+
         // Metadata without any recorded checksum only checks presence.
         let mut no_sha = installed.metadata.clone();
         no_sha.sha256 = None;
@@ -843,13 +1659,175 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn custom_models_register_validate_and_remove() {
+        let db = Database::open_in_memory().expect("open");
+        register_catalog(&db).expect("register");
+        let work = TempWorkDir::new("athanscribe-custom").expect("temp dir");
+
+        // Local file + vocab registration.
+        let model_file = work.path().join("my-model.onnx");
+        std::fs::write(&model_file, b"onnx-weights").expect("model");
+        let vocab_file = work.path().join("vocab.json");
+        std::fs::write(&vocab_file, b"{}").expect("vocab");
+
+        let spec = CustomModelSpec {
+            name: "My Local Whisper".to_string(),
+            backend: ModelBackend::Onnx,
+            source_kind: ModelSourceKind::LocalFile,
+            model_path: model_file.to_string_lossy().to_string(),
+            vocab_path: Some(vocab_file.to_string_lossy().to_string()),
+            extra_args: Some("--beam 5".to_string()),
+            language: None,
+        };
+        let registered = register_custom_model(&db, &spec).expect("register custom");
+        assert!(registered.id.starts_with("custom-"));
+        assert_eq!(registered.name, "My Local Whisper");
+        assert_eq!(registered.source_kind, ModelSourceKind::LocalFile);
+        assert_eq!(registered.backend, Some(ModelBackend::Onnx));
+        assert_eq!(
+            registered.model_path.as_deref(),
+            Some(model_file.to_string_lossy().as_ref())
+        );
+        assert_eq!(
+            registered.vocab_path.as_deref(),
+            Some(vocab_file.to_string_lossy().as_ref())
+        );
+        assert_eq!(registered.extra_args.as_deref(), Some("--beam 5"));
+        assert!(registered.installed);
+        assert_eq!(registered.language, "my");
+        assert_eq!(registered.size_bytes, Some(b"onnx-weights".len() as u64));
+        assert!(registered.license.is_some());
+
+        let stored = db.get_model(&registered.id).expect("stored");
+        assert_eq!(stored, registered);
+        verify_installed_model(&stored).await.expect("custom local file verifies");
+
+        // Local directory registration.
+        let dir_spec = CustomModelSpec {
+            name: "My Local Dir".to_string(),
+            backend: ModelBackend::Gguf,
+            source_kind: ModelSourceKind::LocalDir,
+            model_path: work.path().to_string_lossy().to_string(),
+            vocab_path: None,
+            extra_args: None,
+            language: Some("my".to_string()),
+        };
+        let dir_model = register_custom_model(&db, &dir_spec).expect("register dir");
+        assert_eq!(dir_model.source_kind, ModelSourceKind::LocalDir);
+        verify_installed_model(&dir_model).await.expect("dir verifies");
+
+        // Hugging Face repo registration (runtime resolves the id).
+        let hf_spec = CustomModelSpec {
+            name: "HF Seamless".to_string(),
+            backend: ModelBackend::Seamless,
+            source_kind: ModelSourceKind::HfRepo,
+            model_path: "owner/my-model".to_string(),
+            vocab_path: None,
+            extra_args: Some("--mode hf".to_string()),
+            language: None,
+        };
+        let hf_model = register_custom_model(&db, &hf_spec).expect("register hf");
+        assert_eq!(hf_model.source_kind, ModelSourceKind::HfRepo);
+        assert_eq!(hf_model.model_path.as_deref(), Some("owner/my-model"));
+        verify_installed_model(&hf_model)
+            .await
+            .expect("hf repo needs no local file");
+
+        // Validation failures.
+        let missing_file = CustomModelSpec {
+            name: "Missing".to_string(),
+            backend: ModelBackend::Onnx,
+            source_kind: ModelSourceKind::LocalFile,
+            model_path: work.path().join("nope.onnx").to_string_lossy().to_string(),
+            vocab_path: None,
+            extra_args: None,
+            language: None,
+        };
+        assert!(matches!(
+            register_custom_model(&db, &missing_file),
+            Err(CoreError::Model(message)) if message.contains("not found")
+        ));
+
+        let bad_hf = CustomModelSpec {
+            name: "Bad HF".to_string(),
+            backend: ModelBackend::Seamless,
+            source_kind: ModelSourceKind::HfRepo,
+            model_path: "noslash".to_string(),
+            vocab_path: None,
+            extra_args: None,
+            language: None,
+        };
+        assert!(matches!(
+            register_custom_model(&db, &bad_hf),
+            Err(CoreError::InvalidConfig(_))
+        ));
+
+        let catalog_as_custom = CustomModelSpec {
+            name: "Catalog".to_string(),
+            backend: ModelBackend::Onnx,
+            source_kind: ModelSourceKind::Catalog,
+            model_path: "x".to_string(),
+            vocab_path: None,
+            extra_args: None,
+            language: None,
+        };
+        assert!(matches!(
+            register_custom_model(&db, &catalog_as_custom),
+            Err(CoreError::InvalidConfig(_))
+        ));
+
+        let empty_name = CustomModelSpec {
+            name: "   ".to_string(),
+            backend: ModelBackend::Onnx,
+            source_kind: ModelSourceKind::HfRepo,
+            model_path: "owner/model".to_string(),
+            vocab_path: None,
+            extra_args: None,
+            language: None,
+        };
+        assert!(matches!(
+            register_custom_model(&db, &empty_name),
+            Err(CoreError::InvalidConfig(_))
+        ));
+
+        let bad_vocab = CustomModelSpec {
+            name: "Bad Vocab".to_string(),
+            backend: ModelBackend::Onnx,
+            source_kind: ModelSourceKind::LocalFile,
+            model_path: model_file.to_string_lossy().to_string(),
+            vocab_path: Some(work.path().join("missing-vocab.json").to_string_lossy().to_string()),
+            extra_args: None,
+            language: None,
+        };
+        assert!(matches!(
+            register_custom_model(&db, &bad_vocab),
+            Err(CoreError::Model(message)) if message.contains("vocabulary file")
+        ));
+
+        // Catalog model cannot be removed through the custom-model API.
+        let err = remove_custom_model(&db, "thura2/freococo-myanmar-asr-onnx")
+            .expect_err("catalog removal refused");
+        assert!(matches!(err, CoreError::Model(message) if message.contains("catalog")));
+        assert!(db.get_model("thura2/freococo-myanmar-asr-onnx").is_ok());
+
+        // Custom models can be removed.
+        assert!(remove_custom_model(&db, &registered.id).expect("remove"));
+        assert!(matches!(db.get_model(&registered.id), Err(CoreError::NotFound(_))));
+        assert!(matches!(
+            remove_custom_model(&db, "missing-id"),
+            Err(CoreError::NotFound(_))
+        ));
+    }
+
+    #[tokio::test]
     async fn catalog_sync_and_install_status_round_trip_through_database() {
         let db = Database::open_in_memory().expect("open");
         register_catalog(&db).expect("register");
 
         let models = db.list_models().expect("list");
         assert_eq!(models.len(), catalog().len());
-        assert!(models.iter().all(|m| !m.installed && m.path.is_none()));
+        assert!(models.iter().all(|m| !m.installed && m.model_path.is_none()));
+        assert!(models.iter().all(|m| m.source_kind == ModelSourceKind::Catalog));
         assert!(models.iter().all(|m| m.backend.is_some() && m.license.is_some()));
         for entry in catalog() {
             let saved = db.get_model(&entry.model_id).expect("entry in db");
@@ -857,26 +1835,21 @@ mod tests {
             assert_eq!(saved.backend, Some(entry.backend));
             assert_eq!(saved.license.as_deref(), Some(entry.license.as_str()));
             assert_eq!(saved.size_bytes, Some(entry.size_bytes));
+            assert_eq!(saved.sha256, entry.sha256);
         }
 
-        let entry = find_model("whisper-small-myanmar-onnx").expect("entry");
+        let entry = find_model("thura2/freococo-myanmar-asr-onnx").expect("entry");
         let work = TempWorkDir::new("athanscribe-db-install").expect("temp dir");
         let local_path = work.path().join(&entry.filename);
+        let local_vocab = work.path().join("vocab.json");
+        let metadata = installed_metadata(
+            entry,
+            &local_path,
+            Some(&local_vocab),
+            "a".repeat(64),
+        );
         let installed = InstalledModel {
-            metadata: ModelMetadata {
-                id: entry.model_id.clone(),
-                name: entry.display_name.clone(),
-                language: entry.language.clone(),
-                version: None,
-                path: Some(local_path.to_string_lossy().to_string()),
-                description: Some(entry.description.clone()),
-                backend: Some(entry.backend),
-                license: Some(entry.license.clone()),
-                size_bytes: Some(entry.size_bytes),
-                sha256: Some("a".repeat(64)),
-                installed: true,
-                created_at: now_ms(),
-            },
+            metadata: metadata.clone(),
             path: local_path.clone(),
             downloaded_bytes: entry.size_bytes,
             sha256: "a".repeat(64),
@@ -885,18 +1858,26 @@ mod tests {
         let saved = mark_model_installed(&db, &installed).expect("mark installed");
         assert!(saved.installed);
         assert_eq!(
-            saved.path.as_deref(),
+            saved.model_path.as_deref(),
             Some(local_path.to_string_lossy().as_ref())
+        );
+        assert_eq!(
+            saved.vocab_path.as_deref(),
+            Some(local_vocab.to_string_lossy().as_ref())
         );
         assert_eq!(saved.sha256.as_deref(), Some("a".repeat(64).as_str()));
 
-        // Re-registering the catalog keeps install state and local path.
+        // Re-registering the catalog keeps install state, paths and digest.
         register_catalog(&db).expect("re-register");
         let after = db.get_model(&entry.model_id).expect("reload");
         assert!(after.installed);
         assert_eq!(
-            after.path.as_deref(),
+            after.model_path.as_deref(),
             Some(local_path.to_string_lossy().as_ref())
+        );
+        assert_eq!(
+            after.vocab_path.as_deref(),
+            Some(local_vocab.to_string_lossy().as_ref())
         );
         assert_eq!(after.sha256.as_deref(), Some("a".repeat(64).as_str()));
     }

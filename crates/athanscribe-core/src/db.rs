@@ -8,8 +8,8 @@ use rusqlite::{Connection, OptionalExtension, Row, params};
 
 use crate::error::{CoreError, Result};
 use crate::models::{
-    AudioChunk, JobStatus, ModelBackend, ModelMetadata, RunStatus, TranscriptSegment,
-    TranscriptionJob, TranscriptionRun, now_ms,
+    AudioChunk, JobStatus, ModelBackend, ModelMetadata, ModelSourceKind, RunStatus,
+    TranscriptSegment, TranscriptionJob, TranscriptionRun, now_ms,
 };
 
 /// Embedded schema. Idempotent so it can run on every database open.
@@ -48,7 +48,11 @@ CREATE TABLE IF NOT EXISTS models (
     size_bytes  INTEGER,
     sha256      TEXT,
     installed   INTEGER NOT NULL DEFAULT 0,
-    created_at  INTEGER NOT NULL
+    created_at  INTEGER NOT NULL,
+    source_kind TEXT NOT NULL DEFAULT 'catalog',
+    model_path  TEXT,
+    vocab_path  TEXT,
+    extra_args  TEXT
 );
 
 CREATE TABLE IF NOT EXISTS runs (
@@ -125,6 +129,18 @@ impl Database {
         self.ensure_column("models", "size_bytes", "INTEGER")?;
         self.ensure_column("models", "sha256", "TEXT")?;
         self.ensure_column("models", "installed", "INTEGER NOT NULL DEFAULT 0")?;
+        self.ensure_column("models", "source_kind", "TEXT NOT NULL DEFAULT 'catalog'")?;
+        self.ensure_column("models", "model_path", "TEXT")?;
+        self.ensure_column("models", "vocab_path", "TEXT")?;
+        self.ensure_column("models", "extra_args", "TEXT")?;
+        // Migrate legacy rows created before BYO-model support landed.
+        self.conn.execute_batch(
+            "UPDATE models SET model_path = path
+                WHERE model_path IS NULL AND path IS NOT NULL;
+             UPDATE models SET backend = 'seamless' WHERE backend = 'python_sidecar';
+             UPDATE models SET source_kind = 'catalog'
+                WHERE source_kind IS NULL OR source_kind = '';",
+        )?;
         Ok(())
     }
 
@@ -321,8 +337,9 @@ impl Database {
     pub fn save_model(&self, model: &ModelMetadata) -> Result<()> {
         self.conn.execute(
             "INSERT INTO models
-                (id, name, language, version, path, description, backend, license, size_bytes, sha256, installed, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+                (id, name, language, version, path, description, backend, license, size_bytes, sha256,
+                 installed, created_at, source_kind, model_path, vocab_path, extra_args)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
              ON CONFLICT(id) DO UPDATE SET
                 name = excluded.name,
                 language = excluded.language,
@@ -333,13 +350,17 @@ impl Database {
                 license = excluded.license,
                 size_bytes = excluded.size_bytes,
                 sha256 = excluded.sha256,
-                installed = excluded.installed",
+                installed = excluded.installed,
+                source_kind = excluded.source_kind,
+                model_path = excluded.model_path,
+                vocab_path = excluded.vocab_path,
+                extra_args = excluded.extra_args",
             params![
                 model.id,
                 model.name,
                 model.language,
                 model.version,
-                model.path,
+                model.model_path,
                 model.description,
                 model.backend.map(|b| b.as_str()),
                 model.license,
@@ -347,6 +368,10 @@ impl Database {
                 model.sha256,
                 installed_to_sql(model.installed),
                 model.created_at,
+                model.source_kind.as_str(),
+                model.model_path,
+                model.vocab_path,
+                model.extra_args,
             ],
         )?;
         Ok(())
@@ -357,7 +382,8 @@ impl Database {
         let model = self
             .conn
             .query_row(
-                "SELECT id, name, language, version, path, description,
+                "SELECT id, name, language, version, COALESCE(model_path, path),
+                        source_kind, vocab_path, extra_args, description,
                         backend, license, size_bytes, sha256, installed, created_at
                  FROM models WHERE id = ?1",
                 params![id],
@@ -370,7 +396,8 @@ impl Database {
     /// List all registered models, oldest first.
     pub fn list_models(&self) -> Result<Vec<ModelMetadata>> {
         let mut stmt = self.conn.prepare(
-            "SELECT id, name, language, version, path, description,
+            "SELECT id, name, language, version, COALESCE(model_path, path),
+                    source_kind, vocab_path, extra_args, description,
                     backend, license, size_bytes, sha256, installed, created_at
              FROM models ORDER BY created_at, id",
         )?;
@@ -610,28 +637,34 @@ fn installed_to_sql(installed: bool) -> i64 {
 }
 
 fn row_to_model(row: &Row<'_>) -> rusqlite::Result<ModelMetadata> {
-    let backend: Option<String> = row.get(6)?;
+    let backend: Option<String> = row.get(9)?;
     let backend = match backend {
         Some(value) => Some(
             ModelBackend::from_str(&value)
-                .map_err(|e| status_error(6, format!("invalid model backend: {e}")))?,
+                .map_err(|e| status_error(9, format!("invalid model backend: {e}")))?,
         ),
         None => None,
     };
-    let installed: i64 = row.get(10)?;
+    let source_kind: String = row.get(5)?;
+    let source_kind = ModelSourceKind::from_str(&source_kind)
+        .map_err(|e| status_error(5, format!("invalid model source kind: {e}")))?;
+    let installed: i64 = row.get(13)?;
     Ok(ModelMetadata {
         id: row.get(0)?,
         name: row.get(1)?,
         language: row.get(2)?,
         version: row.get(3)?,
-        path: row.get(4)?,
-        description: row.get(5)?,
+        model_path: row.get(4)?,
+        source_kind,
+        vocab_path: row.get(6)?,
+        extra_args: row.get(7)?,
+        description: row.get(8)?,
         backend,
-        license: row.get(7)?,
-        size_bytes: row.get::<_, Option<i64>>(8)?.map(|bytes| bytes.max(0) as u64),
-        sha256: row.get(9)?,
+        license: row.get(10)?,
+        size_bytes: row.get::<_, Option<i64>>(11)?.map(|bytes| bytes.max(0) as u64),
+        sha256: row.get(12)?,
         installed: installed != 0,
-        created_at: row.get(11)?,
+        created_at: row.get(14)?,
     })
 }
 

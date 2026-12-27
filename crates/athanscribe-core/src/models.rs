@@ -249,12 +249,14 @@ impl TranscriptSegment {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ModelBackend {
-    /// Quantized GGUF model executed by a local runner.
+    /// Quantized GGUF model executed by a local runner or whisper.cpp sidecar.
     Gguf,
-    /// ONNX model executed by a local runner.
+    /// ONNX model executed by the sidecar's ONNX runtime path.
     Onnx,
-    /// External Python sidecar process (for example SeamlessM4T).
-    PythonSidecar,
+    /// SeamlessM4T-style model executed by the Python sidecar.
+    Seamless,
+    /// User-provided sidecar runtime implemented by a custom script.
+    CustomSidecar,
 }
 
 impl ModelBackend {
@@ -263,7 +265,8 @@ impl ModelBackend {
         match self {
             ModelBackend::Gguf => "gguf",
             ModelBackend::Onnx => "onnx",
-            ModelBackend::PythonSidecar => "python_sidecar",
+            ModelBackend::Seamless => "seamless",
+            ModelBackend::CustomSidecar => "custom_sidecar",
         }
     }
 }
@@ -281,9 +284,59 @@ impl FromStr for ModelBackend {
         match s.trim().to_ascii_lowercase().as_str() {
             "gguf" => Ok(ModelBackend::Gguf),
             "onnx" => Ok(ModelBackend::Onnx),
-            "python_sidecar" | "python-sidecar" => Ok(ModelBackend::PythonSidecar),
+            "seamless" | "python_sidecar" | "python-sidecar" => Ok(ModelBackend::Seamless),
+            "custom_sidecar" | "custom-sidecar" => Ok(ModelBackend::CustomSidecar),
             other => Err(CoreError::InvalidConfig(format!(
                 "unknown model backend `{other}`"
+            ))),
+        }
+    }
+}
+
+/// Where a model record came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ModelSourceKind {
+    /// Entry from the curated static catalog.
+    #[default]
+    Catalog,
+    /// User-registered single model file on disk.
+    LocalFile,
+    /// User-registered model directory on disk.
+    LocalDir,
+    /// User-registered Hugging Face repository id (resolved by the runtime).
+    HfRepo,
+}
+
+impl ModelSourceKind {
+    /// Stable string used in the database and IPC payloads.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            ModelSourceKind::Catalog => "catalog",
+            ModelSourceKind::LocalFile => "local_file",
+            ModelSourceKind::LocalDir => "local_dir",
+            ModelSourceKind::HfRepo => "hf_repo",
+        }
+    }
+}
+
+impl fmt::Display for ModelSourceKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for ModelSourceKind {
+    type Err = CoreError;
+
+    fn from_str(s: &str) -> Result<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "catalog" => Ok(ModelSourceKind::Catalog),
+            "local_file" | "local-file" => Ok(ModelSourceKind::LocalFile),
+            "local_dir" | "local-dir" => Ok(ModelSourceKind::LocalDir),
+            "hf_repo" | "hf-repo" => Ok(ModelSourceKind::HfRepo),
+            other => Err(CoreError::InvalidConfig(format!(
+                "unknown model source kind `{other}`"
             ))),
         }
     }
@@ -296,18 +349,24 @@ pub struct ModelMetadata {
     pub name: String,
     pub language: String,
     pub version: Option<String>,
-    /// Local path of the installed model file, when downloaded.
-    pub path: Option<String>,
+    /// Whether this row comes from the curated catalog or was user-registered.
+    pub source_kind: ModelSourceKind,
+    /// Local file/directory path, or a Hugging Face repo id for `HfRepo` models.
+    pub model_path: Option<String>,
+    /// Optional vocabulary/tokenizer file (for example `vocab.json`).
+    pub vocab_path: Option<String>,
+    /// Optional extra arguments forwarded to the sidecar runtime.
+    pub extra_args: Option<String>,
     pub description: Option<String>,
-    /// Execution backend (GGUF / ONNX / Python sidecar).
+    /// Execution backend (GGUF / ONNX / Seamless / custom sidecar).
     pub backend: Option<ModelBackend>,
     /// License of the model weights.
     pub license: Option<String>,
     /// Approximate download size in bytes.
     pub size_bytes: Option<u64>,
-    /// Expected or verified SHA-256 of the model file.
+    /// Verified SHA-256 of the primary model file, when known.
     pub sha256: Option<String>,
-    /// Whether the model is downloaded and ready on disk.
+    /// Whether the model is downloaded/registered and ready to run.
     pub installed: bool,
     pub created_at: i64,
 }
@@ -320,7 +379,10 @@ impl ModelMetadata {
             name: name.into(),
             language: language.into(),
             version: None,
-            path: None,
+            source_kind: ModelSourceKind::Catalog,
+            model_path: None,
+            vocab_path: None,
+            extra_args: None,
             description: None,
             backend: None,
             license: None,

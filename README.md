@@ -64,27 +64,68 @@ Backend packages (optional; the core never links ML runtimes):
 | Backend | Script mode | Needs |
 | --- | --- | --- |
 | `seamless` (Python sidecar) | SeamlessM4T v2 | `transformers`, `torch`, `soundfile` |
-| `onnx` (ONNX) | Whisper fine-tune ONNX | `optimum[onnxruntime]`, `transformers` |
+| `onnx` without `--vocab` | Whisper fine-tune ONNX | `optimum[onnxruntime]`, `transformers` |
+| `onnx` with `--vocab` | CTC models (e.g. `thura2/freococo-myanmar-asr-onnx`) | `onnxruntime`, `numpy`, `soundfile` |
 | `gguf` (GGUF) | whisper.cpp | `whisper-cli` on `PATH` or `ATHANSCRIBE_WHISPER_CLI` |
+| `custom_sidecar` | Your own script | `ATHANSCRIBE_SIDECAR_SCRIPT` implementing the JSON protocol |
+
+The sidecar accepts optional `--vocab <path>` (vocabulary/tokenizer file) and
+ignores unknown extra arguments, so custom wrappers and future flags stay
+compatible. The `custom_sidecar` backend has no built-in implementation in the
+reference script: point `ATHANSCRIBE_SIDECAR_SCRIPT` at a script of your own
+(see the protocol above) or the job fails with a clear configuration
+error. The ONNX CTC path decodes per-frame syllable ids greedily (collapse
+repeats, drop blank id 0, look up in `vocab.json`, join syllables with spaces)
+and returns an empty transcript for clips under 0.5 s, matching upstream.
 
 Environment overrides: `ATHANSCRIBE_PYTHON` (interpreter, default `python3`),
 `ATHANSCRIBE_SIDECAR_SCRIPT` (custom script path), `ATHANSCRIBE_WHISPER_CLI`
 (whisper.cpp binary). In-process GGUF/ONNX execution (`LocalModelRunner`)
 remains a stub; installed models currently run through the sidecar.
 
+### Bring-your-own (custom) models
+
+The **Models** tab can register any local or Hugging Face ASR model:
+
+- **Local model file** — point at a `.onnx`, `.gguf`, `.bin`, `.safetensors` …
+  file on disk.
+- **Local model folder** — point at a directory of weights/config files.
+- **Hugging Face repo** — an `owner/repo` id resolved by the backend runtime at
+  transcription time (needs network/Hub access and the right Python packages).
+- Optional **vocabulary file** (`vocab.json`) and **extra sidecar arguments**
+  (parsed with quote support, e.g. `--beam 5 --hotwords 'my words'`).
+- Backend: `onnx`, `gguf`, `seamless`, or `custom_sidecar`.
+
+Custom models are stored in the SQLite `models` table with `source_kind`
+(`catalog` / `local_file` / `local_dir` / `hf_repo`), `backend`,
+`model_path`, optional `vocab_path` and `extra_args`, appear in the Transcribe
+engine dropdown next to catalog models and `MockTranscriber`, and can be
+removed without touching catalog rows. The same checks apply as for catalog
+models: local paths are validated at registration and re-checked (with the
+sidecar runtime) before a job starts.
+
 ## Model catalog & licenses
 
-The catalog in `crates/athanscribe-core/src/models_manager.rs` lists three
-curated tiers. **Download URLs, sizes and file names are placeholders** chosen
-as catalog defaults — verify them against upstream releases before relying on
-them (pull requests welcome). Checksums are `None` where upstream publishes
-none, but every install computes and stores the actual SHA-256.
+The catalog in `crates/athanscribe-core/src/models_manager.rs` lists five
+curated entries. Two are **verified** against upstream releases (exact file
+sizes and SHA-256); the other three are **placeholders** — their URLs, sizes and
+file names should be verified against upstream before relying on them (pull
+requests welcome). Checksums are `None` where upstream publishes none, but
+every install computes and stores the actual SHA-256.
 
-| Model id | Tier | Backend | License |
+| Model id | Tier / notes | Backend | License |
 | --- | --- | --- | --- |
-| `omniasr-burmese-gguf` | Fast | GGUF (whisper.cpp) | CC BY-NC 4.0 (non-commercial) |
-| `whisper-small-myanmar-onnx` | Balanced | ONNX | Apache-2.0 |
-| `seamless-m4t-v2-large` | High accuracy (research) | Python sidecar | CC BY-NC 4.0 (non-commercial) |
+| `thura2/freococo-myanmar-asr-onnx` | Verified: `freococo.onnx` (78,115,082 B, sha256 `07f445eb…a3c`) + `vocab.json` (60,989 B, sha256 `5154e188…e8e`); greedy CTC syllable output; clips < 0.5 s return empty | ONNX + `--vocab` | Apache-2.0 |
+| `freococo/myanmar_asr` | Verified multi-file PyTorch reference (weights, configs, vocab, `transcribe.py`/`model.py`); no upstream single-file sha256 | custom sidecar | Apache-2.0 |
+| `omniasr-burmese-gguf` | Fast (placeholder URL/size) | GGUF (whisper.cpp) | CC BY-NC 4.0 (non-commercial) |
+| `whisper-small-myanmar-onnx` | Balanced (placeholder URL/size) | ONNX | Apache-2.0 |
+| `seamless-m4t-v2-large` | High accuracy research (placeholder URL/size) | Seamless sidecar | CC BY-NC 4.0 (non-commercial) |
+
+`freococo/myanmar_asr` ships no single-file checksum upstream, so its file
+`sha256` values are `None` (not fabricated); the installer still hashes what
+it downloads and re-verifies installed files before a run. The ONNX export is
+the runnable CPU path today (through the sidecar's ONNX CTC decoder); the
+PyTorch reference needs a custom sidecar wrapper (`ATHANSCRIBE_SIDECAR_SCRIPT`).
 
 Non-commercial license notes are shown in the Models tab and on each model
 card. Re-check upstream licenses before redistribution or commercial use.
