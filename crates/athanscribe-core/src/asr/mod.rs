@@ -1,0 +1,83 @@
+//! Pluggable speech-recognition (ASR) interface.
+//!
+//! The pipeline talks to any backend through the async [`Transcriber`] trait.
+//! Real local runners (GGUF/ONNX) and optional Python sidecars plug in behind
+//! the same boundary without pulling ML dependencies into `athanscribe-core`.
+
+pub mod mock;
+pub mod runners;
+
+use std::path::PathBuf;
+
+use async_trait::async_trait;
+use serde::{Deserialize, Serialize};
+
+use crate::error::Result;
+
+pub use mock::{MOCK_SAMPLE_TEXTS, MockTranscriber};
+pub use runners::{LocalModelRunner, PythonSidecarTranscriber};
+
+/// One audio chunk handed to a transcriber.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TranscriptionRequest {
+    /// Index of the chunk within the job's chunk sequence.
+    pub chunk_index: u32,
+    /// Path of the normalized WAV chunk on disk.
+    pub audio_path: PathBuf,
+    /// Start offset of the chunk on the job timeline, in milliseconds.
+    pub start_ms: i64,
+    /// End offset of the chunk on the job timeline, in milliseconds.
+    pub end_ms: i64,
+    /// BCP-47-ish language code (for example `my` for Burmese).
+    pub language: String,
+}
+
+impl TranscriptionRequest {
+    /// Duration of this chunk in milliseconds.
+    pub fn duration_ms(&self) -> i64 {
+        self.end_ms - self.start_ms
+    }
+}
+
+/// One transcript segment produced by a transcriber.
+///
+/// Timestamps are absolute offsets on the job timeline (not relative to the
+/// chunk), so the pipeline can persist them directly.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TranscribedSegment {
+    pub start_ms: i64,
+    pub end_ms: i64,
+    pub text: String,
+    pub speaker: Option<String>,
+}
+
+/// Result of transcribing one chunk.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChunkTranscription {
+    pub segments: Vec<TranscribedSegment>,
+}
+
+impl ChunkTranscription {
+    /// Build a transcription from segments.
+    pub fn new(segments: Vec<TranscribedSegment>) -> Self {
+        Self { segments }
+    }
+
+    /// Whether the transcriber produced no speech.
+    pub fn is_empty(&self) -> bool {
+        self.segments.iter().all(|s| s.text.trim().is_empty())
+    }
+}
+
+/// Async speech-recognition backend.
+///
+/// Implementations must be `Send + Sync` so they can be shared across tasks
+/// (for example behind an `Arc<dyn Transcriber>` in the desktop app).
+#[async_trait]
+pub trait Transcriber: Send + Sync {
+    /// Human-readable backend name (for logs and UI).
+    fn name(&self) -> &str;
+
+    /// Transcribe one audio chunk.
+    async fn transcribe(&self, request: &TranscriptionRequest) -> Result<ChunkTranscription>;
+}

@@ -1,14 +1,22 @@
 //! Core library for AthanScribe: domain models, SQLite persistence, audio
-//! preprocessing, Myanmar text handling, chunk merging and exporters.
+//! preprocessing, Myanmar text handling, chunk merging, pluggable ASR,
+//! model management, exporters and the end-to-end pipeline.
 
+pub mod asr;
 pub mod audio;
 pub mod db;
 pub mod error;
 pub mod export;
 pub mod merge;
 pub mod models;
+pub mod models_manager;
 pub mod myanmar;
+pub mod pipeline;
 
+pub use asr::{
+    ChunkTranscription, LocalModelRunner, MOCK_SAMPLE_TEXTS, MockTranscriber,
+    PythonSidecarTranscriber, TranscribedSegment, Transcriber, TranscriptionRequest,
+};
 pub use audio::{
     AudioProbe, CancelToken, ChunkConfig, ChunkWindow, PreparedAudio, PreparedChunk, TempWorkDir,
     chunk_windows, preprocess_audio, probe_audio, split_wav_into_chunks,
@@ -22,15 +30,24 @@ pub use export::{
     wrap_text, write_docx, write_json, write_srt, write_txt,
 };
 pub use merge::{
-    ChunkTranscript, MergedSegment, MergedTranscript, merge_chunk_transcripts, merge_segments,
+    ChunkTranscript, MergedSegment, MergedTranscript, join_text_fragments, merge_chunk_transcripts,
+    merge_segments,
 };
 pub use models::{
-    AudioChunk, JobStatus, ModelMetadata, RunStatus, TranscriptSegment, TranscriptionJob,
-    TranscriptionRun, new_id, now_ms,
+    AudioChunk, JobStatus, ModelBackend, ModelMetadata, RunStatus, TranscriptSegment,
+    TranscriptionJob, TranscriptionRun, new_id, now_ms,
+};
+pub use models_manager::{
+    DownloadProgress, DownloadProgressCallback, InstalledModel, ModelCatalogEntry, catalog,
+    download_and_install, download_model, find_model, install_model_from_reader,
+    mark_model_installed, register_catalog, sha256_hex,
 };
 pub use myanmar::{
     CleanupOptions, Encoding, clean_text, convert_text, detect_encoding, is_zawgyi,
     unicode_to_zawgyi, zawgyi_to_unicode,
+};
+pub use pipeline::{
+    PipelineConfig, PipelineOutcome, PipelineStage, ProgressEvent, ProgressSink, run_pipeline,
 };
 
 /// Returns the version of the `athanscribe-core` crate.

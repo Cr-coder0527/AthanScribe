@@ -35,6 +35,18 @@ pub enum CoreError {
     #[error("invalid audio: {0}")]
     InvalidAudio(String),
 
+    /// Speech-recognition backend failure.
+    #[error("transcription failed: {0}")]
+    Asr(String),
+
+    /// Downloaded bytes did not match the expected SHA-256 checksum.
+    #[error("checksum mismatch: expected {expected}, found {actual}")]
+    ChecksumMismatch { expected: String, actual: String },
+
+    /// Network transfer failure while downloading a model.
+    #[error("network error: {0}")]
+    Network(String),
+
     /// A configuration value is invalid.
     #[error("invalid configuration: {0}")]
     InvalidConfig(String),

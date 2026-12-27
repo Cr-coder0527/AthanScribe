@@ -39,6 +39,32 @@ pub struct MergedTranscript {
     pub segments: Vec<MergedSegment>,
 }
 
+/// Join text fragments using the transcript boundary rule: a single ASCII
+/// space is inserted only when both sides touch ASCII alphanumerics; Myanmar
+/// script fragments are concatenated directly.
+pub fn join_text_fragments<'a, I>(fragments: I) -> String
+where
+    I: IntoIterator<Item = &'a str>,
+{
+    let mut out = String::new();
+    let mut last_char: Option<char> = None;
+    for fragment in fragments {
+        let text = fragment.trim();
+        if text.is_empty() {
+            continue;
+        }
+        if let (Some(prev), Some(next)) = (last_char, text.chars().next())
+            && prev.is_ascii_alphanumeric()
+            && next.is_ascii_alphanumeric()
+        {
+            out.push(' ');
+        }
+        out.push_str(text);
+        last_char = text.chars().next_back();
+    }
+    out
+}
+
 impl MergedTranscript {
     /// Full transcript text, joining segments in timeline order.
     ///
@@ -46,24 +72,7 @@ impl MergedTranscript {
     /// ASCII alphanumerics (Latin words); scriptio-continua text such as
     /// Myanmar is concatenated directly.
     pub fn text(&self) -> String {
-        let mut out = String::new();
-        let mut last_char: Option<char> = None;
-        for segment in &self.segments {
-            let text = segment.text.trim();
-            if text.is_empty() {
-                continue;
-            }
-            let first_char = text.chars().next();
-            if let (Some(prev), Some(next)) = (last_char, first_char)
-                && prev.is_ascii_alphanumeric()
-                && next.is_ascii_alphanumeric()
-            {
-                out.push(' ');
-            }
-            out.push_str(text);
-            last_char = text.chars().next_back();
-        }
-        out
+        join_text_fragments(self.segments.iter().map(|s| s.text.as_str()))
     }
 
     /// Whether any segment contains text.

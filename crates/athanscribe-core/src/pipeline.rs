@@ -1,0 +1,788 @@
+//! End-to-end transcription pipeline orchestrator.
+//!
+//! One call runs a job from source audio to persisted transcript:
+//! preprocess (probe + 16 kHz mono transcode + chunking) → transcribe each
+//! chunk through a [`Transcriber`] → merge overlapping chunk text → persist
+//! `runs` and `segments` (canonical Myanmar Unicode, `raw_text` untouched).
+//!
+//! Progress is emitted as structured [`ProgressEvent`]s so the Tauri layer
+//! can forward them straight to the UI.
+
+use std::collections::{HashMap, HashSet};
+use std::path::Path;
+use std::sync::Arc;
+
+use serde::{Deserialize, Serialize};
+use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
+
+use crate::asr::{ChunkTranscription, Transcriber, TranscriptionRequest};
+use crate::audio::{CancelToken, ChunkConfig, preprocess_audio};
+use crate::db::{ChunkSpan, Database};
+use crate::error::{CoreError, Result};
+use crate::merge::{ChunkTranscript, MergedTranscript, join_text_fragments, merge_chunk_transcripts};
+use crate::models::{JobStatus, RunStatus, TranscriptSegment};
+
+/// Stage of a pipeline run reported in progress events.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PipelineStage {
+    Preprocessing,
+    Transcribing,
+    Merging,
+    Persisting,
+    Completed,
+    Failed,
+    Cancelled,
+}
+
+impl PipelineStage {
+    /// Stable lowercase name for logs and IPC payloads.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            PipelineStage::Preprocessing => "preprocessing",
+            PipelineStage::Transcribing => "transcribing",
+            PipelineStage::Merging => "merging",
+            PipelineStage::Persisting => "persisting",
+            PipelineStage::Completed => "completed",
+            PipelineStage::Failed => "failed",
+            PipelineStage::Cancelled => "cancelled",
+        }
+    }
+}
+
+/// Structured progress update emitted during a pipeline run.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProgressEvent {
+    pub stage: PipelineStage,
+    pub current_chunk: u32,
+    pub total_chunks: u32,
+    /// Overall progress from 0 to 100.
+    pub percent: u8,
+    pub message: Option<String>,
+}
+
+impl ProgressEvent {
+    fn new(stage: PipelineStage, current_chunk: u32, total_chunks: u32, percent: u8) -> Self {
+        Self {
+            stage,
+            current_chunk,
+            total_chunks,
+            percent,
+            message: None,
+        }
+    }
+
+    fn with_message(mut self, message: impl Into<String>) -> Self {
+        self.message = Some(message.into());
+        self
+    }
+}
+
+/// Cloneable progress sink that fans events out to a callback or channel.
+#[derive(Clone, Default)]
+pub struct ProgressSink {
+    callback: Option<Arc<dyn Fn(ProgressEvent) + Send + Sync>>,
+}
+
+impl ProgressSink {
+    /// A sink that drops all events.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// A sink that forwards events to `callback`.
+    pub fn callback<F>(callback: F) -> Self
+    where
+        F: Fn(ProgressEvent) + Send + Sync + 'static,
+    {
+        Self {
+            callback: Some(Arc::new(callback)),
+        }
+    }
+
+    /// Create a sink paired with an unbounded channel receiver, ready to be
+    /// bridged into a Tauri event stream.
+    pub fn channel() -> (Self, UnboundedReceiver<ProgressEvent>) {
+        let (tx, rx) = unbounded_channel();
+        let sink = Self::callback(move |event| {
+            let _ = tx.send(event);
+        });
+        (sink, rx)
+    }
+
+    /// Emit one event to the configured callback (if any).
+    pub fn emit(&self, event: ProgressEvent) {
+        if let Some(callback) = &self.callback {
+            callback(event);
+        }
+    }
+}
+
+/// Pipeline configuration.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PipelineConfig {
+    pub chunk: ChunkConfig,
+    /// Language hint passed to the transcriber (`my` for Burmese).
+    pub language: String,
+}
+
+impl Default for PipelineConfig {
+    fn default() -> Self {
+        Self {
+            chunk: ChunkConfig::default(),
+            language: "my".to_string(),
+        }
+    }
+}
+
+impl PipelineConfig {
+    /// Default chunking with a specific language hint.
+    pub fn new(language: impl Into<String>) -> Self {
+        Self {
+            chunk: ChunkConfig::default(),
+            language: language.into(),
+        }
+    }
+
+    /// Override the chunk length/overlap configuration.
+    pub fn with_chunk_config(mut self, chunk: ChunkConfig) -> Self {
+        self.chunk = chunk;
+        self
+    }
+}
+
+/// Successful result of a pipeline run.
+#[derive(Debug, Clone)]
+pub struct PipelineOutcome {
+    pub job_id: String,
+    pub run_id: String,
+    pub job_status: JobStatus,
+    pub run_status: RunStatus,
+    pub duration_ms: i64,
+    pub chunk_count: u32,
+    /// Persisted, ordered, overlap-deduplicated segments.
+    pub segments: Vec<TranscriptSegment>,
+    /// In-memory merged timeline (same content as `segments`).
+    pub merged: MergedTranscript,
+    /// Full merged transcript text.
+    pub merged_text: String,
+}
+
+#[derive(Debug, Default)]
+struct RunContext {
+    total_chunks: u32,
+    completed_chunks: u32,
+    last_percent: u8,
+}
+
+fn emit(
+    progress: &ProgressSink,
+    ctx: &mut RunContext,
+    stage: PipelineStage,
+    current_chunk: u32,
+    total_chunks: u32,
+    percent: u8,
+) {
+    ctx.last_percent = percent;
+    progress.emit(ProgressEvent::new(stage, current_chunk, total_chunks, percent));
+}
+
+/// Run the full pipeline for `job_id`/`run_id` and return the persisted
+/// transcript.
+///
+/// `JobStatus`/`RunStatus` are always updated: on success both end
+/// `Completed`; on error both end `Failed` with the error message; on
+/// cancellation both end `Cancelled`. Anything written to `work_dir`
+/// (normalized WAV and chunk files) is left there; pass a [`crate::audio::TempWorkDir`]
+/// to clean it up automatically.
+pub async fn run_pipeline(
+    db: &Database,
+    job_id: &str,
+    run_id: &str,
+    source_audio: &Path,
+    transcriber: &dyn Transcriber,
+    config: &PipelineConfig,
+    work_dir: &Path,
+    cancel: Option<&CancelToken>,
+    progress: &ProgressSink,
+) -> Result<PipelineOutcome> {
+    // Fail fast if the caller passed unknown ids; nothing to transition yet.
+    db.get_job(job_id)?;
+    db.get_run(run_id)?;
+
+    let mut ctx = RunContext::default();
+    let result = run_pipeline_inner(
+        db,
+        job_id,
+        run_id,
+        source_audio,
+        transcriber,
+        config,
+        work_dir,
+        cancel,
+        progress,
+        &mut ctx,
+    )
+    .await;
+
+    match result {
+        Ok(mut outcome) => {
+            db.update_run_status(run_id, RunStatus::Completed, None)?;
+            db.update_job_status(job_id, JobStatus::Completed, None)?;
+            progress.emit(ProgressEvent::new(
+                PipelineStage::Completed,
+                ctx.completed_chunks,
+                ctx.total_chunks,
+                100,
+            ));
+            outcome.job_status = JobStatus::Completed;
+            outcome.run_status = RunStatus::Completed;
+            Ok(outcome)
+        }
+        Err(error) => {
+            let (job_status, run_status, stage) = match &error {
+                CoreError::Cancelled => (
+                    JobStatus::Cancelled,
+                    RunStatus::Cancelled,
+                    PipelineStage::Cancelled,
+                ),
+                _ => (JobStatus::Failed, RunStatus::Failed, PipelineStage::Failed),
+            };
+            let message = error.to_string();
+            let _ = db.update_run_status(run_id, run_status, Some(&message));
+            let _ = db.update_job_status(job_id, job_status, Some(&message));
+            progress.emit(
+                ProgressEvent::new(
+                    stage,
+                    ctx.completed_chunks,
+                    ctx.total_chunks,
+                    ctx.last_percent,
+                )
+                .with_message(message),
+            );
+            Err(error)
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_pipeline_inner(
+    db: &Database,
+    job_id: &str,
+    run_id: &str,
+    source_audio: &Path,
+    transcriber: &dyn Transcriber,
+    config: &PipelineConfig,
+    work_dir: &Path,
+    cancel: Option<&CancelToken>,
+    progress: &ProgressSink,
+    ctx: &mut RunContext,
+) -> Result<PipelineOutcome> {
+    // ---- Preprocess -----------------------------------------------------
+    db.update_job_status(job_id, JobStatus::Preprocessing, None)?;
+    db.update_run_status(run_id, RunStatus::Running, None)?;
+    emit(
+        progress,
+        ctx,
+        PipelineStage::Preprocessing,
+        0,
+        0,
+        5,
+    );
+
+    let prepared = preprocess_audio(source_audio, work_dir, &config.chunk, cancel).await?;
+    let duration_ms = prepared.probe.duration_ms;
+    db.set_job_duration(job_id, duration_ms)?;
+
+    let total_chunks = prepared.chunks.len() as u32;
+    ctx.total_chunks = total_chunks;
+
+    db.clear_chunks(job_id)?;
+    let mut chunk_ids: HashMap<u32, i64> = HashMap::new();
+    for chunk in &prepared.chunks {
+        let path_string = chunk.path.to_string_lossy().to_string();
+        let stored = db.insert_chunk(
+            job_id,
+            &ChunkSpan {
+                chunk_index: chunk.chunk_index,
+                start_ms: chunk.start_ms,
+                end_ms: chunk.end_ms,
+            },
+            Some(&path_string),
+        )?;
+        chunk_ids.insert(chunk.chunk_index, stored.id);
+    }
+
+    // ---- Transcribe -----------------------------------------------------
+    db.update_job_status(job_id, JobStatus::Transcribing, None)?;
+    let mut chunk_transcripts: Vec<ChunkTranscript> = Vec::with_capacity(prepared.chunks.len());
+    let mut chunk_speakers: HashMap<u32, String> = HashMap::new();
+
+    for chunk in &prepared.chunks {
+        if cancel.is_some_and(|token| token.is_cancelled()) {
+            return Err(CoreError::Cancelled);
+        }
+
+        let request = TranscriptionRequest {
+            chunk_index: chunk.chunk_index,
+            audio_path: chunk.path.clone(),
+            start_ms: chunk.start_ms,
+            end_ms: chunk.end_ms,
+            language: config.language.clone(),
+        };
+        let transcription = transcriber.transcribe(&request).await?;
+        let (text, speaker) = summarize_chunk(&transcription);
+        if let Some(speaker) = speaker {
+            chunk_speakers.insert(chunk.chunk_index, speaker);
+        }
+        chunk_transcripts.push(ChunkTranscript {
+            chunk_index: chunk.chunk_index,
+            start_ms: chunk.start_ms,
+            end_ms: chunk.end_ms,
+            text,
+        });
+
+        ctx.completed_chunks = ctx.completed_chunks.saturating_add(1);
+        let percent = if total_chunks == 0 {
+            90
+        } else {
+            10 + ((u32::from(ctx.completed_chunks.min(total_chunks)) * 80) / total_chunks) as u8
+        };
+        emit(
+            progress,
+            ctx,
+            PipelineStage::Transcribing,
+            ctx.completed_chunks,
+            total_chunks,
+            percent,
+        );
+    }
+
+    // ---- Merge ----------------------------------------------------------
+    db.update_job_status(job_id, JobStatus::Merging, None)?;
+    emit(
+        progress,
+        ctx,
+        PipelineStage::Merging,
+        ctx.completed_chunks,
+        total_chunks,
+        92,
+    );
+    let merged = merge_chunk_transcripts(&chunk_transcripts);
+    let merged_text = merged.text();
+
+    // ---- Persist --------------------------------------------------------
+    emit(
+        progress,
+        ctx,
+        PipelineStage::Persisting,
+        total_chunks,
+        total_chunks,
+        96,
+    );
+    db.clear_segments(run_id)?;
+
+    let mut segments: Vec<TranscriptSegment> = Vec::new();
+    for merged_segment in &merged.segments {
+        if merged_segment.text.trim().is_empty() {
+            continue;
+        }
+        let chunk_id = chunk_ids.get(&merged_segment.chunk_index).copied();
+        let mut stored = db.insert_segment(
+            run_id,
+            chunk_id,
+            merged_segment.chunk_index,
+            merged_segment.start_ms,
+            merged_segment.end_ms,
+            &merged_segment.text,
+        )?;
+        if let Some(speaker) = chunk_speakers.get(&merged_segment.chunk_index) {
+            stored = db.update_segment_speaker(stored.id, Some(speaker))?;
+        }
+        segments.push(stored);
+    }
+
+    Ok(PipelineOutcome {
+        job_id: job_id.to_string(),
+        run_id: run_id.to_string(),
+        job_status: JobStatus::Merging,
+        run_status: RunStatus::Running,
+        duration_ms,
+        chunk_count: total_chunks,
+        segments,
+        merged,
+        merged_text,
+    })
+}
+
+/// Collapse a chunk's segments into one text and an optional consistent
+/// speaker label (kept only when every segment in the chunk agrees).
+fn summarize_chunk(transcription: &ChunkTranscription) -> (String, Option<String>) {
+    let texts: Vec<&str> = transcription
+        .segments
+        .iter()
+        .map(|segment| segment.text.as_str())
+        .collect();
+    let text = join_text_fragments(texts);
+
+    let speakers: HashSet<Option<&str>> = transcription
+        .segments
+        .iter()
+        .map(|segment| segment.speaker.as_deref())
+        .collect();
+    let speaker = if speakers.len() == 1 {
+        speakers.into_iter().next().flatten().map(str::to_string)
+    } else {
+        None
+    };
+    (text, speaker)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::asr::MockTranscriber;
+    use crate::audio::TempWorkDir;
+    use std::io::Write;
+    use std::time::Duration;
+
+    fn has_tool(name: &str) -> bool {
+        std::process::Command::new(name)
+            .arg("-version")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok()
+    }
+
+    fn ffmpeg_available() -> bool {
+        has_tool("ffprobe") && has_tool("ffmpeg")
+    }
+
+    /// Write a canonical 16 kHz mono 16-bit PCM WAV of `duration_ms` silence.
+    fn write_silence_wav(path: &Path, duration_ms: u64) {
+        let data_len = (duration_ms * 32) as u32; // 16000 Hz * 2 bytes / 1000 ms
+        let riff_size = data_len + 36;
+        let mut header = Vec::with_capacity(44);
+        header.extend_from_slice(b"RIFF");
+        header.extend_from_slice(&riff_size.to_le_bytes());
+        header.extend_from_slice(b"WAVE");
+        header.extend_from_slice(b"fmt ");
+        header.extend_from_slice(&16u32.to_le_bytes());
+        header.extend_from_slice(&1u16.to_le_bytes());
+        header.extend_from_slice(&1u16.to_le_bytes());
+        header.extend_from_slice(&16_000u32.to_le_bytes());
+        header.extend_from_slice(&32_000u32.to_le_bytes());
+        header.extend_from_slice(&2u16.to_le_bytes());
+        header.extend_from_slice(&16u16.to_le_bytes());
+        header.extend_from_slice(b"data");
+        header.extend_from_slice(&data_len.to_le_bytes());
+        let mut file = std::fs::File::create(path).expect("create wav");
+        file.write_all(&header).expect("header");
+        file.write_all(&vec![0u8; data_len as usize]).expect("data");
+        file.flush().expect("flush");
+    }
+
+    /// Three-chunk layout with texts that duplicate across overlap boundaries.
+    fn pipeline_fixture() -> (TempWorkDir, ChunkConfig) {
+        let work = TempWorkDir::new("athanscribe-pipeline").expect("temp dir");
+        write_silence_wav(&work.path().join("source.wav"), 3_000);
+        let chunk = ChunkConfig {
+            chunk_ms: 1_500,
+            overlap_ms: 500,
+        };
+        (work, chunk)
+    }
+
+    #[test]
+    fn three_chunk_overlap_deduplicates_to_expected_text() {
+        let texts = [
+            "မင်္ဂလာပါ ကျွန်တော် AthanScribe မှ ကြိုဆို",
+            "AthanScribe မှ ကြိုဆိုပါတယ်",
+            "ပါတယ်နောက်ဆုံးအပိုင်း",
+        ];
+        let chunks: Vec<ChunkTranscript> = texts
+            .iter()
+            .enumerate()
+            .zip([(0, 1500), (1000, 2500), (2000, 3000)])
+            .map(|((index, text), (start, end))| ChunkTranscript {
+                chunk_index: index as u32,
+                start_ms: start,
+                end_ms: end,
+                text: text.to_string(),
+            })
+            .collect();
+        let merged = merge_chunk_transcripts(&chunks);
+        assert_eq!(
+            merged.text(),
+            "မင်္ဂလာပါ ကျွန်တော် AthanScribe မှ ကြိုဆိုပါတယ်နောက်ဆုံးအပိုင်း"
+        );
+        assert_eq!(merged.segments[1].text, "ပါတယ်");
+        assert_eq!(merged.segments[2].text, "နောက်ဆုံးအပိုင်း");
+    }
+
+    #[tokio::test]
+    async fn pipeline_runs_end_to_end_and_persists_deduplicated_transcript() {
+        if !ffmpeg_available() {
+            eprintln!("skipping: ffmpeg/ffprobe not installed");
+            return;
+        }
+
+        let (work, chunk_config) = pipeline_fixture();
+        let source = work.path().join("source.wav");
+        let db = Database::open_in_memory().expect("db");
+        let job = db.create_job(source.to_string_lossy().as_ref()).expect("job");
+        let run = db.create_run(&job.id, None).expect("run");
+
+        let mock = MockTranscriber::new().with_texts([
+            "မင်္ဂလာပါ ကျွန်တော် AthanScribe မှ ကြိုဆို",
+            "AthanScribe မှ ကြိုဆိုပါတယ်",
+            "ပါတယ်နောက်ဆုံးအပိုင်း",
+        ]);
+        let config = PipelineConfig::new("my").with_chunk_config(chunk_config);
+
+        let (sink, mut rx) = ProgressSink::channel();
+        let outcome = run_pipeline(
+            &db,
+            &job.id,
+            &run.id,
+            &source,
+            &mock,
+            &config,
+            &work.path().join("run-work"),
+            None,
+            &sink,
+        )
+        .await
+        .expect("pipeline");
+
+        // Statuses transition to Completed.
+        assert_eq!(outcome.job_status, JobStatus::Completed);
+        assert_eq!(outcome.run_status, RunStatus::Completed);
+        assert_eq!(db.get_job(&job.id).expect("job").status, JobStatus::Completed);
+        assert_eq!(db.get_run(&run.id).expect("run").status, RunStatus::Completed);
+        assert_eq!(db.get_job(&job.id).expect("job").duration_ms, Some(3_000));
+        assert_eq!(mock.calls(), 3);
+        assert_eq!(outcome.chunk_count, 3);
+
+        // Chunks with exact offsets were stored.
+        let stored_chunks = db.list_chunks(&job.id).expect("chunks");
+        assert_eq!(stored_chunks.len(), 3);
+        assert_eq!(
+            stored_chunks
+                .iter()
+                .map(|c| (c.start_ms, c.end_ms))
+                .collect::<Vec<_>>(),
+            vec![(0, 1_500), (1_000, 2_500), (2_000, 3_000)]
+        );
+
+        // Persisted segments are ordered and overlap-deduplicated.
+        let persisted = db.list_segments(&run.id).expect("segments");
+        assert_eq!(persisted.len(), 3);
+        assert_eq!(persisted[0].raw_text, "မင်္ဂလာပါ ကျွန်တော် AthanScribe မှ ကြိုဆို");
+        assert_eq!(persisted[1].raw_text, "ပါတယ်");
+        assert_eq!(persisted[2].raw_text, "နောက်ဆုံးအပိုင်း");
+        assert!(persisted.iter().all(|s| s.edited_text.is_none()));
+        assert!(persisted.windows(2).all(|w| w[0].start_ms <= w[1].start_ms));
+        assert_eq!(persisted[1].start_ms, 1_000);
+        assert_eq!(persisted[2].end_ms, 3_000);
+
+        let expected_text = "မင်္ဂလာပါ ကျွန်တော် AthanScribe မှ ကြိုဆိုပါတယ်နောက်ဆုံးအပိုင်း";
+        assert_eq!(outcome.merged_text, expected_text);
+        assert_eq!(outcome.segments.len(), 3);
+        assert_eq!(
+            persisted.iter().map(|s| s.raw_text.as_str()).collect::<String>(),
+            expected_text
+        );
+
+        // Progress event sequence: preprocessing → transcribing 1..3 → merging
+        // → persisting → completed, with non-decreasing percentages.
+        let mut events = Vec::new();
+        while let Ok(event) = rx.try_recv() {
+            events.push(event);
+        }
+        let stages: Vec<PipelineStage> = events.iter().map(|e| e.stage).collect();
+        assert_eq!(
+            stages,
+            vec![
+                PipelineStage::Preprocessing,
+                PipelineStage::Transcribing,
+                PipelineStage::Transcribing,
+                PipelineStage::Transcribing,
+                PipelineStage::Merging,
+                PipelineStage::Persisting,
+                PipelineStage::Completed,
+            ]
+        );
+        let transcribing: Vec<&ProgressEvent> = events
+            .iter()
+            .filter(|e| e.stage == PipelineStage::Transcribing)
+            .collect();
+        assert_eq!(
+            transcribing
+                .iter()
+                .map(|e| (e.current_chunk, e.total_chunks))
+                .collect::<Vec<_>>(),
+            vec![(1, 3), (2, 3), (3, 3)]
+        );
+        assert!(events.windows(2).all(|w| w[0].percent <= w[1].percent));
+        assert_eq!(events.last().expect("last").percent, 100);
+        assert!(events.iter().all(|e| e.stage != PipelineStage::Failed));
+    }
+
+    #[tokio::test]
+    async fn pipeline_marks_job_and_run_failed_on_transcriber_error() {
+        if !ffmpeg_available() {
+            eprintln!("skipping: ffmpeg/ffprobe not installed");
+            return;
+        }
+        let (work, chunk_config) = pipeline_fixture();
+        let source = work.path().join("source.wav");
+        let db = Database::open_in_memory().expect("db");
+        let job = db.create_job(source.to_string_lossy().as_ref()).expect("job");
+        let run = db.create_run(&job.id, None).expect("run");
+
+        let mock = MockTranscriber::new().failing_on_chunk(1);
+        let config = PipelineConfig::new("my").with_chunk_config(chunk_config);
+        let (sink, mut rx) = ProgressSink::channel();
+
+        let err = run_pipeline(
+            &db,
+            &job.id,
+            &run.id,
+            &source,
+            &mock,
+            &config,
+            &work.path().join("run-work"),
+            None,
+            &sink,
+        )
+        .await
+        .expect_err("must fail");
+        assert!(matches!(err, CoreError::Asr(_)));
+
+        let job_after = db.get_job(&job.id).expect("job");
+        let run_after = db.get_run(&run.id).expect("run");
+        assert_eq!(job_after.status, JobStatus::Failed);
+        assert!(job_after.error.is_some());
+        assert_eq!(run_after.status, RunStatus::Failed);
+        assert!(run_after.error.is_some());
+        // Segments are only written after merging, so none are persisted.
+        assert!(db.list_segments(&run.id).expect("segments").is_empty());
+
+        let mut last = None;
+        while let Ok(event) = rx.try_recv() {
+            last = Some(event);
+        }
+        let last = last.expect("events emitted");
+        assert_eq!(last.stage, PipelineStage::Failed);
+        assert!(last.message.is_some());
+        assert!(last.percent < 100);
+    }
+
+    #[tokio::test]
+    async fn pipeline_marks_job_and_run_cancelled_on_cancel_token() {
+        if !ffmpeg_available() {
+            eprintln!("skipping: ffmpeg/ffprobe not installed");
+            return;
+        }
+        let (work, chunk_config) = pipeline_fixture();
+        let source = work.path().join("source.wav");
+        let db = Database::open_in_memory().expect("db");
+        let job = db.create_job(source.to_string_lossy().as_ref()).expect("job");
+        let run = db.create_run(&job.id, None).expect("run");
+
+        let token = CancelToken::new();
+        let mock = MockTranscriber::new()
+            .with_cancel_token(token.clone())
+            .cancelling_on_chunk(1);
+        let config = PipelineConfig::new("my").with_chunk_config(chunk_config);
+        let (sink, mut rx) = ProgressSink::channel();
+
+        let err = run_pipeline(
+            &db,
+            &job.id,
+            &run.id,
+            &source,
+            &mock,
+            &config,
+            &work.path().join("run-work"),
+            Some(&token),
+            &sink,
+        )
+        .await
+        .expect_err("must cancel");
+        assert!(matches!(err, CoreError::Cancelled));
+
+        assert_eq!(db.get_job(&job.id).expect("job").status, JobStatus::Cancelled);
+        assert_eq!(db.get_run(&run.id).expect("run").status, RunStatus::Cancelled);
+        assert!(db.list_segments(&run.id).expect("segments").is_empty());
+        // Only chunk 0 completed before cancellation hit chunk 1.
+        assert_eq!(mock.calls(), 2);
+
+        let mut last = None;
+        while let Ok(event) = rx.try_recv() {
+            last = Some(event);
+        }
+        assert_eq!(
+            last.expect("events").stage,
+            PipelineStage::Cancelled
+        );
+    }
+
+    #[tokio::test]
+    async fn pipeline_marks_failed_when_source_audio_is_missing() {
+        if !ffmpeg_available() {
+            eprintln!("skipping: ffmpeg/ffprobe not installed");
+            return;
+        }
+        let work = TempWorkDir::new("athanscribe-pipeline-missing").expect("temp dir");
+        let db = Database::open_in_memory().expect("db");
+        let job = db.create_job("/nonexistent/source.wav").expect("job");
+        let run = db.create_run(&job.id, None).expect("run");
+        let mock = MockTranscriber::new().with_delay(Duration::from_millis(1));
+        let sink = ProgressSink::new();
+
+        let err = run_pipeline(
+            &db,
+            &job.id,
+            &run.id,
+            Path::new("/nonexistent/source.wav"),
+            &mock,
+            &PipelineConfig::default(),
+            &work.path().join("run-work"),
+            None,
+            &sink,
+        )
+        .await
+        .expect_err("must fail");
+        assert!(matches!(err, CoreError::CommandFailed { .. }));
+
+        assert_eq!(db.get_job(&job.id).expect("job").status, JobStatus::Failed);
+        assert_eq!(db.get_run(&run.id).expect("run").status, RunStatus::Failed);
+        assert_eq!(mock.calls(), 0);
+    }
+
+    #[tokio::test]
+    async fn progress_sink_callback_and_channel_deliver_events() {
+        use std::sync::Mutex;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let counter = Arc::new(AtomicUsize::new(0));
+        let seen = Arc::clone(&counter);
+        let sink = ProgressSink::callback(move |event: ProgressEvent| {
+            assert_eq!(event.stage, PipelineStage::Merging);
+            seen.fetch_add(1, Ordering::SeqCst);
+        });
+        sink.emit(ProgressEvent::new(PipelineStage::Merging, 0, 0, 92));
+        assert_eq!(counter.load(Ordering::SeqCst), 1);
+
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let sink2 = ProgressSink::callback({
+            let events = Arc::clone(&events);
+            move |event: ProgressEvent| events.lock().expect("lock").push(event)
+        });
+        sink2.emit(ProgressEvent::new(PipelineStage::Persisting, 1, 2, 96));
+        assert_eq!(events.lock().expect("lock").len(), 1);
+    }
+}

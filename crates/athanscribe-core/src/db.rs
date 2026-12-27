@@ -8,8 +8,8 @@ use rusqlite::{Connection, OptionalExtension, Row, params};
 
 use crate::error::{CoreError, Result};
 use crate::models::{
-    AudioChunk, JobStatus, ModelMetadata, RunStatus, TranscriptSegment, TranscriptionJob,
-    TranscriptionRun, now_ms,
+    AudioChunk, JobStatus, ModelBackend, ModelMetadata, RunStatus, TranscriptSegment,
+    TranscriptionJob, TranscriptionRun, now_ms,
 };
 
 /// Embedded schema. Idempotent so it can run on every database open.
@@ -43,6 +43,11 @@ CREATE TABLE IF NOT EXISTS models (
     version     TEXT,
     path        TEXT,
     description TEXT,
+    backend     TEXT,
+    license     TEXT,
+    size_bytes  INTEGER,
+    sha256      TEXT,
+    installed   INTEGER NOT NULL DEFAULT 0,
     created_at  INTEGER NOT NULL
 );
 
@@ -113,26 +118,34 @@ impl Database {
     /// Apply the embedded schema (idempotent) and any column migrations.
     pub fn initialize(&self) -> Result<()> {
         self.conn.execute_batch(SCHEMA_SQL)?;
-        self.ensure_speaker_column()?;
+        // Older database files predate these columns.
+        self.ensure_column("segments", "speaker", "TEXT")?;
+        self.ensure_column("models", "backend", "TEXT")?;
+        self.ensure_column("models", "license", "TEXT")?;
+        self.ensure_column("models", "size_bytes", "INTEGER")?;
+        self.ensure_column("models", "sha256", "TEXT")?;
+        self.ensure_column("models", "installed", "INTEGER NOT NULL DEFAULT 0")?;
         Ok(())
     }
 
-    /// Older database files predate the `speaker` column on segments.
-    fn ensure_speaker_column(&self) -> Result<()> {
-        let mut has_speaker = false;
+    /// Add `column` to `table` when it is missing.
+    fn ensure_column(&self, table: &str, column: &str, definition: &str) -> Result<()> {
+        let mut has_column = false;
         {
-            let mut stmt = self.conn.prepare("PRAGMA table_info(segments)")?;
+            let mut stmt = self.conn.prepare(&format!("PRAGMA table_info({table})"))?;
             let rows = stmt.query_map([], |row| row.get::<_, String>(1))?;
             for name in rows {
-                if name? == "speaker" {
-                    has_speaker = true;
+                if name? == column {
+                    has_column = true;
                     break;
                 }
             }
         }
-        if !has_speaker {
-            self.conn
-                .execute_batch("ALTER TABLE segments ADD COLUMN speaker TEXT;")?;
+        if !has_column {
+            // Table and column names are compile-time constants from `initialize`.
+            self.conn.execute_batch(&format!(
+                "ALTER TABLE {table} ADD COLUMN {column} {definition};"
+            ))?;
         }
         Ok(())
     }
@@ -269,6 +282,14 @@ impl Database {
         })
     }
 
+    /// Delete all chunk rows of a job (used when re-running preprocessing).
+    pub fn clear_chunks(&self, job_id: &str) -> Result<u32> {
+        let deleted = self
+            .conn
+            .execute("DELETE FROM chunks WHERE job_id = ?1", params![job_id])?;
+        Ok(deleted as u32)
+    }
+
     /// List a job's chunks ordered by chunk index.
     pub fn list_chunks(&self, job_id: &str) -> Result<Vec<AudioChunk>> {
         let mut stmt = self.conn.prepare(
@@ -299,14 +320,20 @@ impl Database {
     /// Insert or replace a model record.
     pub fn save_model(&self, model: &ModelMetadata) -> Result<()> {
         self.conn.execute(
-            "INSERT INTO models (id, name, language, version, path, description, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+            "INSERT INTO models
+                (id, name, language, version, path, description, backend, license, size_bytes, sha256, installed, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
              ON CONFLICT(id) DO UPDATE SET
                 name = excluded.name,
                 language = excluded.language,
                 version = excluded.version,
                 path = excluded.path,
-                description = excluded.description",
+                description = excluded.description,
+                backend = excluded.backend,
+                license = excluded.license,
+                size_bytes = excluded.size_bytes,
+                sha256 = excluded.sha256,
+                installed = excluded.installed",
             params![
                 model.id,
                 model.name,
@@ -314,6 +341,11 @@ impl Database {
                 model.version,
                 model.path,
                 model.description,
+                model.backend.map(|b| b.as_str()),
+                model.license,
+                model.size_bytes.map(|bytes| bytes as i64),
+                model.sha256,
+                installed_to_sql(model.installed),
                 model.created_at,
             ],
         )?;
@@ -325,20 +357,11 @@ impl Database {
         let model = self
             .conn
             .query_row(
-                "SELECT id, name, language, version, path, description, created_at
+                "SELECT id, name, language, version, path, description,
+                        backend, license, size_bytes, sha256, installed, created_at
                  FROM models WHERE id = ?1",
                 params![id],
-                |row| {
-                    Ok(ModelMetadata {
-                        id: row.get(0)?,
-                        name: row.get(1)?,
-                        language: row.get(2)?,
-                        version: row.get(3)?,
-                        path: row.get(4)?,
-                        description: row.get(5)?,
-                        created_at: row.get(6)?,
-                    })
-                },
+                row_to_model,
             )
             .optional()?;
         model.ok_or_else(|| CoreError::NotFound(format!("model `{id}`")))
@@ -347,20 +370,11 @@ impl Database {
     /// List all registered models, oldest first.
     pub fn list_models(&self) -> Result<Vec<ModelMetadata>> {
         let mut stmt = self.conn.prepare(
-            "SELECT id, name, language, version, path, description, created_at
+            "SELECT id, name, language, version, path, description,
+                    backend, license, size_bytes, sha256, installed, created_at
              FROM models ORDER BY created_at, id",
         )?;
-        let rows = stmt.query_map([], |row| {
-            Ok(ModelMetadata {
-                id: row.get(0)?,
-                name: row.get(1)?,
-                language: row.get(2)?,
-                version: row.get(3)?,
-                path: row.get(4)?,
-                description: row.get(5)?,
-                created_at: row.get(6)?,
-            })
-        })?;
+        let rows = stmt.query_map([], row_to_model)?;
         let mut models = Vec::new();
         for row in rows {
             models.push(row?);
@@ -566,6 +580,14 @@ impl Database {
         Ok(segments)
     }
 
+    /// Delete all segments of a run (used when re-running transcription).
+    pub fn clear_segments(&self, run_id: &str) -> Result<u32> {
+        let deleted = self
+            .conn
+            .execute("DELETE FROM segments WHERE run_id = ?1", params![run_id])?;
+        Ok(deleted as u32)
+    }
+
     /// Delete a segment.
     pub fn delete_segment(&self, id: i64) -> Result<bool> {
         let deleted = self
@@ -581,6 +603,36 @@ fn status_error(column: usize, message: String) -> rusqlite::Error {
         Type::Text,
         Box::new(CoreError::InvalidConfig(message)),
     )
+}
+
+fn installed_to_sql(installed: bool) -> i64 {
+    if installed { 1 } else { 0 }
+}
+
+fn row_to_model(row: &Row<'_>) -> rusqlite::Result<ModelMetadata> {
+    let backend: Option<String> = row.get(6)?;
+    let backend = match backend {
+        Some(value) => Some(
+            ModelBackend::from_str(&value)
+                .map_err(|e| status_error(6, format!("invalid model backend: {e}")))?,
+        ),
+        None => None,
+    };
+    let installed: i64 = row.get(10)?;
+    Ok(ModelMetadata {
+        id: row.get(0)?,
+        name: row.get(1)?,
+        language: row.get(2)?,
+        version: row.get(3)?,
+        path: row.get(4)?,
+        description: row.get(5)?,
+        backend,
+        license: row.get(7)?,
+        size_bytes: row.get::<_, Option<i64>>(8)?.map(|bytes| bytes.max(0) as u64),
+        sha256: row.get(9)?,
+        installed: installed != 0,
+        created_at: row.get(11)?,
+    })
 }
 
 fn row_to_job(row: &Row<'_>) -> rusqlite::Result<TranscriptionJob> {

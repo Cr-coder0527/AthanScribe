@@ -245,6 +245,50 @@ impl TranscriptSegment {
     }
 }
 
+/// Runtime backend used to execute a speech-recognition model.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ModelBackend {
+    /// Quantized GGUF model executed by a local runner.
+    Gguf,
+    /// ONNX model executed by a local runner.
+    Onnx,
+    /// External Python sidecar process (for example SeamlessM4T).
+    PythonSidecar,
+}
+
+impl ModelBackend {
+    /// Stable string used in the database and JSON payloads.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            ModelBackend::Gguf => "gguf",
+            ModelBackend::Onnx => "onnx",
+            ModelBackend::PythonSidecar => "python_sidecar",
+        }
+    }
+}
+
+impl fmt::Display for ModelBackend {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for ModelBackend {
+    type Err = CoreError;
+
+    fn from_str(s: &str) -> Result<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "gguf" => Ok(ModelBackend::Gguf),
+            "onnx" => Ok(ModelBackend::Onnx),
+            "python_sidecar" | "python-sidecar" => Ok(ModelBackend::PythonSidecar),
+            other => Err(CoreError::InvalidConfig(format!(
+                "unknown model backend `{other}`"
+            ))),
+        }
+    }
+}
+
 /// Metadata describing a local speech-recognition model.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ModelMetadata {
@@ -252,8 +296,19 @@ pub struct ModelMetadata {
     pub name: String,
     pub language: String,
     pub version: Option<String>,
+    /// Local path of the installed model file, when downloaded.
     pub path: Option<String>,
     pub description: Option<String>,
+    /// Execution backend (GGUF / ONNX / Python sidecar).
+    pub backend: Option<ModelBackend>,
+    /// License of the model weights.
+    pub license: Option<String>,
+    /// Approximate download size in bytes.
+    pub size_bytes: Option<u64>,
+    /// Expected or verified SHA-256 of the model file.
+    pub sha256: Option<String>,
+    /// Whether the model is downloaded and ready on disk.
+    pub installed: bool,
     pub created_at: i64,
 }
 
@@ -267,6 +322,11 @@ impl ModelMetadata {
             version: None,
             path: None,
             description: None,
+            backend: None,
+            license: None,
+            size_bytes: None,
+            sha256: None,
+            installed: false,
             created_at: now_ms(),
         }
     }
