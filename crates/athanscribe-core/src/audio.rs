@@ -535,6 +535,21 @@ fn read_wav_info(file: &mut File) -> Result<WavInfo> {
     })
 }
 
+/// Read a normalized 16 kHz mono 16-bit PCM WAV into mono `f32` samples in
+/// `-1.0..=1.0`, as expected by native ONNX speech models.
+pub fn read_normalized_wav_samples(path: &Path) -> Result<Vec<f32>> {
+    let mut file = File::open(path)?;
+    let info = read_wav_info(&mut file)?;
+    let byte_len = info.data_len.saturating_sub(info.data_len % 2) as usize;
+    let mut bytes = vec![0u8; byte_len];
+    file.seek(SeekFrom::Start(info.data_offset))?;
+    file.read_exact(&mut bytes)?;
+    Ok(bytes
+        .chunks_exact(2)
+        .map(|chunk| i16::from_le_bytes([chunk[0], chunk[1]]) as f32 / 32_768.0)
+        .collect())
+}
+
 fn build_wav_header(info: &WavInfo, data_len: u32) -> Result<[u8; 44]> {
     let riff_size = data_len
         .checked_add(36)

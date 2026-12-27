@@ -248,7 +248,7 @@ static CATALOG: LazyLock<Vec<ModelCatalogEntry>> = LazyLock::new(|| {
                 },
             ],
             language: "my".to_string(),
-            description: "Verified ONNX export of freococo/myanmar_asr: 23.8M-parameter Conformer CTC model with a 2,566-token Burmese syllable vocabulary (Apache-2.0). Runs locally through the sidecar's ONNX CTC backend.".to_string(),
+            description: "Verified ONNX export of freococo/myanmar_asr: 23.8M-parameter Conformer CTC model with a 2,566-token Burmese syllable vocabulary (Apache-2.0). Runs natively in-process via ONNX Runtime (no Python needed).".to_string(),
             notes: Some("Greedy CTC syllable output: the ONNX graph takes 16 kHz mono float32 samples in -1..1 as [1, samples] (log-mel front end is inside the graph) and emits per-frame syllable ids. Decode by collapsing repeated ids, dropping blank id 0, then looking each id up in vocab.json. Clips shorter than 0.5 s produce an empty transcript, so keep chunk lengths at >= 0.5 s (the default 60 s chunks with 2 s overlap are fine).".to_string()),
         },
         ModelCatalogEntry {

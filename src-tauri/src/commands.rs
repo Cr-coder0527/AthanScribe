@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use athanscribe_core::{
     AudioProbe, CoreError, CustomModelSpec, Database, DownloadProgress, Encoding, ExportFormat,
     ExportMetadata, ExportOptions, JobStatus, MockTranscriber, ModelBackend, ModelMetadata,
-    ModelSourceKind, PipelineConfig, PipelineStage, ProgressEvent, ProgressSink,
+    ModelSourceKind, OnnxCtcTranscriber, PipelineConfig, PipelineStage, ProgressEvent, ProgressSink,
     PythonSidecarTranscriber, RunStatus, Transcriber, TranscriptSegment, TranscriptionJob,
     TranscriptionRun, convert_text, detect_encoding, download_and_install, export_to_file,
     find_model, now_ms, parse_extra_args, probe_audio,
@@ -183,6 +183,22 @@ async fn build_transcriber(
             "model `{}` uses the custom_sidecar backend but no sidecar script is configured;              set ATHANSCRIBE_SIDECAR_SCRIPT to a script that implements the AthanScribe JSON protocol",
             model.name
         )));
+    }
+
+    // Native ONNX CTC runner (no Python): used for local ONNX models that
+    // ship a vocabulary file (for example thura2/freococo-myanmar-asr-onnx).
+    // ONNX models without a vocab, or Hugging Face repo ids, still go through
+    // the Python sidecar path below.
+    if backend == ModelBackend::Onnx && model.source_kind != ModelSourceKind::HfRepo
+        && let Some(vocab_path) = model
+            .vocab_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|path| !path.is_empty())
+    {
+        let transcriber =
+            OnnxCtcTranscriber::new(PathBuf::from(&model_path), PathBuf::from(vocab_path))?;
+        return Ok(Box::new(transcriber));
     }
 
     let program = std::env::var("ATHANSCRIBE_PYTHON")

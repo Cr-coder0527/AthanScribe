@@ -5,6 +5,8 @@
 //! the same boundary without pulling ML dependencies into `athanscribe-core`.
 
 pub mod mock;
+#[cfg(feature = "onnx")]
+pub mod onnx;
 pub mod runners;
 
 use std::path::PathBuf;
@@ -15,6 +17,10 @@ use serde::{Deserialize, Serialize};
 use crate::error::Result;
 
 pub use mock::{MOCK_SAMPLE_TEXTS, MockTranscriber};
+#[cfg(feature = "onnx")]
+pub use onnx::{
+    OnnxCtcTranscriber, decode_ctc_ids, decode_ctc_logits, load_ctc_vocab,
+};
 pub use runners::{LocalModelRunner, PythonSidecarTranscriber, SIDECAR_SCRIPT};
 
 /// One audio chunk handed to a transcriber.

@@ -16,14 +16,18 @@ Burmese speech-to-text desktop app (Tauri v2 + Rust workspace).
 
 ## Requirements
 
-- Rust 1.85+ (edition 2024), Node 20+ (22 recommended)
+- Rust 1.92+ (edition 2024; the native ONNX Runtime wrapper requires 1.92),
+  Node 20+ (22 recommended)
 - `ffmpeg` and `ffprobe` on `PATH` — used at runtime for audio probing and
   transcoding to 16 kHz mono PCM WAV. **The app does not bundle ffmpeg binaries
   yet**; install it with Homebrew (`brew install ffmpeg`), your package manager
   (Linux), or from ffmpeg.org (Windows). Without it, jobs fail with a clear
   "required tool `ffprobe` was not found on PATH" error.
-- For local model transcription: `python3` on `PATH` and the optional Python
-  packages for the backend you use (see below). `MockTranscriber` needs nothing.
+- **ONNX CTC models run natively in Rust** through ONNX Runtime (`ort` crate,
+  default `onnx` feature) — no Python needed. ONNX Runtime is statically linked
+  into the binary on macOS; other backends still use the optional Python
+  sidecar: `python3` on `PATH` plus the backend's packages (see below).
+  `MockTranscriber` needs nothing.
 
 ## Development
 
@@ -36,16 +40,25 @@ cargo test -p athanscribe-core
 cargo run -p athanscribe-cli
 ```
 
-## Local inference (Python sidecar)
+## Local inference
 
 `create_and_start_job` routes by the engine picked in the Transcribe tab:
 
 - **MockTranscriber** — deterministic offline Burmese sample output for tests
   and UI work.
-- **An installed catalog model** — runs `python3 <sidecar>.py` once per audio
-  chunk through `PythonSidecarTranscriber`. The sidecar script is bundled via
-  `include_str!` and written to `<app-data>/sidecar/athanscribe_sidecar.py` at
-  startup.
+- **Local ONNX model with a `vocab.json`** — runs natively in-process through
+  the Rust `ort` ONNX Runtime runner (`OnnxCtcTranscriber`) with zero Python
+  dependencies. It feeds normalized 16 kHz mono WAV chunks to the graph as
+  f32 `[1, samples]` and decodes CTC output (i64 syllable ids or f32 logits:
+  collapse repeats, drop blank 0, look up in `vocab.json`, join with spaces;
+  clips under 0.5 s return empty). This is the path used by
+  `thura2/freococo-myanmar-asr-onnx` and by custom ONNX models registered
+  with a vocabulary file.
+- **Other installed models** (Seamless, GGUF, ONNX without a vocab such as
+  Whisper ONNX, custom sidecar, or Hugging Face repo ids) — run
+  `python3 <sidecar>.py` once per audio chunk through
+  `PythonSidecarTranscriber`. The sidecar script is bundled via `include_str!`
+  and written to `<app-data>/sidecar/athanscribe_sidecar.py` at startup.
 
 Before starting a job the backend verifies the model is marked installed, its
 file exists on disk and (when a SHA-256 was recorded) that its checksum still
@@ -65,7 +78,7 @@ Backend packages (optional; the core never links ML runtimes):
 | --- | --- | --- |
 | `seamless` (Python sidecar) | SeamlessM4T v2 | `transformers`, `torch`, `soundfile` |
 | `onnx` without `--vocab` | Whisper fine-tune ONNX | `optimum[onnxruntime]`, `transformers` |
-| `onnx` with `--vocab` | CTC models (e.g. `thura2/freococo-myanmar-asr-onnx`) | `onnxruntime`, `numpy`, `soundfile` |
+| `onnx` with `--vocab` | CTC models (local models run natively; sidecar used for HF repo ids) | `onnxruntime`, `numpy`, `soundfile` |
 | `gguf` (GGUF) | whisper.cpp | `whisper-cli` on `PATH` or `ATHANSCRIBE_WHISPER_CLI` |
 | `custom_sidecar` | Your own script | `ATHANSCRIBE_SIDECAR_SCRIPT` implementing the JSON protocol |
 
@@ -124,8 +137,13 @@ every install computes and stores the actual SHA-256.
 `freococo/myanmar_asr` ships no single-file checksum upstream, so its file
 `sha256` values are `None` (not fabricated); the installer still hashes what
 it downloads and re-verifies installed files before a run. The ONNX export is
-the runnable CPU path today (through the sidecar's ONNX CTC decoder); the
-PyTorch reference needs a custom sidecar wrapper (`ATHANSCRIBE_SIDECAR_SCRIPT`).
+the runnable CPU path today and runs natively in-process (no Python needed);
+the PyTorch reference needs a custom sidecar wrapper (`ATHANSCRIBE_SIDECAR_SCRIPT`).
+
+ONNX Runtime (via the `ort` crate, MIT OR Apache-2.0) is the only native ML
+dependency; it is compiled into the binary on macOS. Release packaging for
+Windows/Linux should verify that any ONNX Runtime shared library produced by
+`ort`'s `copy-dylibs` feature is included in the bundle.
 
 Non-commercial license notes are shown in the Models tab and on each model
 card. Re-check upstream licenses before redistribution or commercial use.

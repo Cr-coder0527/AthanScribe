@@ -2,10 +2,12 @@
 name = "athanscribe-core"
 version = "0.1.0"
 edition = "2024"
+rust-version = "1.92"
 
 [dependencies]
 async-trait = "0.1"
 docx-rs = "0.4"
+ort = { version = "=2.0.0-rc.15", optional = true }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
 rusqlite = { version = "0.44", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
@@ -18,3 +20,7 @@ uuid = { version = "1", features = ["v4", "serde"] }
 
 [dev-dependencies]
 zip = "8.6"
+
+[features]
+default = ["onnx"]
+onnx = ["dep:ort"]

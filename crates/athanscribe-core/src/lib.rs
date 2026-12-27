@@ -13,6 +13,8 @@ pub mod models_manager;
 pub mod myanmar;
 pub mod pipeline;
 
+#[cfg(feature = "onnx")]
+pub use asr::{OnnxCtcTranscriber, decode_ctc_ids, decode_ctc_logits, load_ctc_vocab};
 pub use asr::{
     ChunkTranscription, LocalModelRunner, MOCK_SAMPLE_TEXTS, MockTranscriber,
     PythonSidecarTranscriber, SIDECAR_SCRIPT, TranscribedSegment, Transcriber,
@@ -20,8 +22,8 @@ pub use asr::{
 };
 pub use audio::{
     AudioProbe, CancelToken, ChunkConfig, ChunkWindow, PreparedAudio, PreparedChunk, TempWorkDir,
-    chunk_windows, preprocess_audio, probe_audio, split_wav_into_chunks,
-    transcode_to_normalized_wav,
+    chunk_windows, preprocess_audio, probe_audio, read_normalized_wav_samples,
+    split_wav_into_chunks, transcode_to_normalized_wav,
 };
 pub use db::{ChunkSpan, Database};
 pub use error::{CoreError, Result};

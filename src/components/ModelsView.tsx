@@ -24,10 +24,17 @@ interface Props {
 
 const BACKEND_LABELS: Record<ModelBackend, string> = {
   gguf: "GGUF · local runner",
-  onnx: "ONNX · sidecar",
+  onnx: "ONNX · native (no Python)",
   seamless: "Seamless · Python sidecar",
   custom_sidecar: "Custom sidecar",
 };
+
+function backendLabel(model: ModelMetadata): string {
+  if (model.backend === "onnx" && !model.vocab_path) {
+    return "ONNX · sidecar (no vocab.json)";
+  }
+  return model.backend ? BACKEND_LABELS[model.backend] : "Unknown backend";
+}
 
 const BACKEND_OPTIONS: { value: ModelBackend; label: string }[] = [
   { value: "onnx", label: "ONNX (sidecar ONNX runtime)" },
@@ -137,9 +144,11 @@ export default function ModelsView({
       <p className="license-note">
         <strong>License &amp; catalog note:</strong> weights marked CC BY-NC 4.0 are for
         non-commercial use only; re-check each model&apos;s upstream license before redistribution
-        or commercial use. Unverified catalog entries say so in their description. Installed
-        models run through the Python sidecar (<code>python3</code> + the backend&apos;s packages)
-        — missing runtimes surface as actionable job errors.
+        or commercial use. Unverified catalog entries say so in their description. ONNX CTC models
+        with a <code>vocab.json</code> run natively inside the app (ONNX Runtime, no Python);
+        Seamless, GGUF, Whisper-ONNX and custom sidecar models use the Python sidecar
+        (<code>python3</code> + the backend&apos;s packages) — missing runtimes surface as actionable
+        job errors.
       </p>
 
       {formOpen && (
@@ -303,9 +312,7 @@ export default function ModelsView({
                 </div>
 
                 <div className="chip-row">
-                  <span className="chip">
-                    {model.backend ? BACKEND_LABELS[model.backend] : "Unknown backend"}
-                  </span>
+                  <span className="chip">{backendLabel(model)}</span>
                   <span
                     className={
                       (model.license ?? "").includes("NC") ? "chip chip-warn" : "chip"

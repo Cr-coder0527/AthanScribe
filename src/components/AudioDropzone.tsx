@@ -107,15 +107,16 @@ export default function AudioDropzone({
 
       {installedModels.length === 0 ? (
         <p className="hint">
-          No local models installed yet — download one in the <strong>Models</strong> tab. Installed
-          models run through the Python sidecar (<code>python3</code> plus the backend&apos;s
-          packages); MockTranscriber always works offline.
+          No local models installed yet — download one in the <strong>Models</strong> tab. ONNX CTC
+          models run natively (no Python); other backends use the Python sidecar
+          (<code>python3</code> plus the backend&apos;s packages). MockTranscriber always works
+          offline.
         </p>
       ) : (
         <p className="hint">
-          Installed models run through the Python sidecar (<code>python3</code> and backend
-          packages). Override with <code>ATHANSCRIBE_PYTHON</code> or{" "}
-          <code>ATHANSCRIBE_SIDECAR_SCRIPT</code> if needed.
+          ONNX CTC models with a vocabulary run natively (no Python). Other backends use the
+          Python sidecar (<code>python3</code> and backend packages; override with{" "}
+          <code>ATHANSCRIBE_PYTHON</code> / <code>ATHANSCRIBE_SIDECAR_SCRIPT</code>).
         </p>
       )}
     </section>
