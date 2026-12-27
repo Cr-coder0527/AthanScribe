@@ -1,0 +1,11 @@
+# Rust
+target/
+
+# Node
+node_modules/
+dist/
+
+# Local model files
+*.gguf
+*.onnx
+*.bin
