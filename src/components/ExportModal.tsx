@@ -1,6 +1,7 @@
 import { useState } from "react";
 
 import { api, errorMessage } from "../api";
+import { normalizeExportPath } from "../exportPath";
 import {
   defaultExportOptions,
   type Encoding,
@@ -45,13 +46,17 @@ export default function ExportModal({
   const [includeSpeakers, setIncludeSpeakers] = useState(true);
   const [path, setPath] = useState("");
   const [busy, setBusy] = useState(false);
+  const [choosingPath, setChoosingPath] = useState(false);
 
   const choosePath = async () => {
+    setChoosingPath(true);
     try {
       const picked = await api.pickSavePath(`transcript.${format}`);
       if (picked) setPath(picked);
     } catch (error) {
       notify("error", `Could not open save dialog: ${errorMessage(error)}`);
+    } finally {
+      setChoosingPath(false);
     }
   };
 
@@ -59,10 +64,6 @@ export default function ExportModal({
     if (!path.trim()) {
       notify("error", "Choose a destination file first.");
       return;
-    }
-    let finalPath = path.trim();
-    if (!finalPath.toLowerCase().endsWith(`.${format}`)) {
-      finalPath = `${finalPath}.${format}`;
     }
     const options: ExportOptions = {
       ...defaultExportOptions(),
@@ -75,6 +76,19 @@ export default function ExportModal({
     };
     setBusy(true);
     try {
+      let finalPath = normalizeExportPath(path, format);
+      if (finalPath !== path) {
+        // The save dialog only confirmed the original path, not the normalized
+        // destination. Ask again so an existing, unrelated file isn't overwritten.
+        const confirmed = await api.pickSavePath(finalPath);
+        if (!confirmed) return;
+        if (normalizeExportPath(confirmed, format) !== confirmed) {
+          notify("error", `Choose a destination ending in .${format}.`);
+          return;
+        }
+        finalPath = confirmed;
+        setPath(confirmed);
+      }
       const written = await api.exportTranscript(jobId, runId, format, options, finalPath);
       onExported(written);
       onClose();
@@ -100,7 +114,7 @@ export default function ExportModal({
             type="button"
             className="icon-btn"
             onClick={onClose}
-            disabled={busy}
+            disabled={busy || choosingPath}
             aria-label="Close export dialog"
           >
             <Icon name="close" size={16} />
@@ -116,7 +130,12 @@ export default function ExportModal({
                   key={item.value}
                   type="button"
                   className={`format-option ${format === item.value ? "active" : ""}`}
-                  onClick={() => setFormat(item.value)}
+                  disabled={busy || choosingPath}
+                  onClick={() => {
+                    // The user must choose a destination for the new format.
+                    if (item.value !== format) setPath("");
+                    setFormat(item.value);
+                  }}
                 >
                   <strong>{item.label}</strong>
                   <span>{item.description}</span>
@@ -231,7 +250,12 @@ export default function ExportModal({
                 readOnly
                 placeholder="Choose a destination file…"
               />
-              <button type="button" className="btn btn-secondary" onClick={() => void choosePath()}>
+              <button
+                type="button"
+                className="btn btn-secondary"
+                onClick={() => void choosePath()}
+                disabled={busy || choosingPath}
+              >
                 <Icon name="folder" size={15} />
                 Browse…
               </button>
@@ -240,14 +264,14 @@ export default function ExportModal({
         </div>
 
         <div className="modal-foot">
-          <button type="button" className="btn btn-secondary" onClick={onClose} disabled={busy}>
+          <button type="button" className="btn btn-secondary" onClick={onClose} disabled={busy || choosingPath}>
             Cancel
           </button>
           <button
             type="button"
             className="btn btn-primary"
             onClick={() => void handleExport()}
-            disabled={busy || !path}
+            disabled={busy || choosingPath || !path}
           >
             <Icon name="download" size={15} />
             {busy ? "Exporting…" : "Confirm export"}
