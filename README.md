@@ -6,7 +6,7 @@ Burmese speech-to-text desktop app (Tauri v2 + Rust workspace).
 
 - `crates/athanscribe-core` — core library: models, SQLite persistence, audio
   preprocessing (`ffprobe`/`ffmpeg`), Myanmar Unicode/Zawgyi handling, chunk
-  merging, pluggable ASR (`MockTranscriber`, Python sidecar adapter), model
+  merging, pluggable ASR (mock, native ONNX CTC, Python sidecar), model
   catalog/downloader, exporters and the pipeline orchestrator
 - `crates/athanscribe-core/sidecar/athanscribe_sidecar.py` — reference Python
   sidecar script bundled into the app data directory on startup
@@ -23,10 +23,12 @@ Burmese speech-to-text desktop app (Tauri v2 + Rust workspace).
   yet**; install it with Homebrew (`brew install ffmpeg`), your package manager
   (Linux), or from ffmpeg.org (Windows). Without it, jobs fail with a clear
   "required tool `ffprobe` was not found on PATH" error.
-- **ONNX CTC models run natively in Rust** through ONNX Runtime (`ort` crate,
-  default `onnx` feature) — no Python needed. ONNX Runtime is statically linked
-  into the binary on macOS; other backends still use the optional Python
-  sidecar: `python3` on `PATH` plus the backend's packages (see below).
+- **Local ONNX files with a vocabulary** run in Rust without Python.
+  The default `onnx` feature of `athanscribe-core` enables the `ort` crate.
+  On macOS, the binary links ONNX Runtime statically.
+- **Python sidecar models** require `python3` on `PATH` and the packages
+  listed below. This includes ONNX models registered by Hugging Face repo
+  ID, even if you also supply a vocabulary.
   `MockTranscriber` needs nothing.
 
 ## Development
@@ -46,7 +48,7 @@ cargo run -p athanscribe-cli
 
 - **MockTranscriber** — deterministic offline Burmese sample output for tests
   and UI work.
-- **Local ONNX model with a `vocab.json`** — runs natively in-process through
+- **Local ONNX file with a nonempty `vocab_path`** — runs in-process through
   the Rust `ort` ONNX Runtime runner (`OnnxCtcTranscriber`) with zero Python
   dependencies. It feeds normalized 16 kHz mono WAV chunks to the graph as
   f32 `[1, samples]` and decodes CTC output (i64 syllable ids or f32 logits:
@@ -54,8 +56,8 @@ cargo run -p athanscribe-cli
   clips under 0.5 s return empty). This is the path used by
   `thura2/freococo-myanmar-asr-onnx` and by custom ONNX models registered
   with a vocabulary file.
-- **Other installed models** (Seamless, GGUF, ONNX without a vocab such as
-  Whisper ONNX, custom sidecar, or Hugging Face repo ids) — run
+- **Other installed models** (Seamless, GGUF, ONNX without a vocabulary,
+  custom sidecars, and all `hf_repo` registrations) — run
   `python3 <sidecar>.py` once per audio chunk through
   `PythonSidecarTranscriber`. The sidecar script is bundled via `include_str!`
   and written to `<app-data>/sidecar/athanscribe_sidecar.py` at startup.
@@ -72,7 +74,7 @@ and must print `{"segments":[{"start_ms":..,"end_ms":..,"text":"..","speaker":nu
 on stdout (absolute job-timeline timestamps, canonical Myanmar Unicode). Non-zero
 exit codes fail the chunk with the stderr text.
 
-Backend packages (optional; the core never links ML runtimes):
+Python sidecar requirements by backend (skip this table for native ONNX CTC):
 
 | Backend | Script mode | Needs |
 | --- | --- | --- |
@@ -93,8 +95,11 @@ and returns an empty transcript for clips under 0.5 s, matching upstream.
 
 Environment overrides: `ATHANSCRIBE_PYTHON` (interpreter, default `python3`),
 `ATHANSCRIBE_SIDECAR_SCRIPT` (custom script path), `ATHANSCRIBE_WHISPER_CLI`
-(whisper.cpp binary). In-process GGUF/ONNX execution (`LocalModelRunner`)
-remains a stub; installed models currently run through the sidecar.
+(whisper.cpp binary).
+
+`LocalModelRunner` is a placeholder for future work. The desktop app selects
+`OnnxCtcTranscriber` directly for native inference in
+[`build_transcriber`](src-tauri/src/commands.rs).
 
 ### Bring-your-own (custom) models
 
