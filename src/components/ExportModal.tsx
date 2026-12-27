@@ -7,24 +7,35 @@ import {
   type ExportFormat,
   type ExportOptions,
 } from "../types";
+import Icon from "./Icon";
 import type { ToastData } from "./Toast";
 
 interface Props {
   jobId: string;
   runId: string;
+  segmentCount: number;
+  fileName: string;
   onClose: () => void;
   onExported: (path: string) => void;
   notify: (kind: ToastData["kind"], message: string) => void;
 }
 
 const FORMATS: { value: ExportFormat; label: string; description: string }[] = [
-  { value: "srt", label: "SRT", description: "Subtitle cues with timestamps" },
-  { value: "txt", label: "TXT", description: "Plain text transcript" },
-  { value: "json", label: "JSON", description: "Structured payload for tools" },
-  { value: "docx", label: "DOCX", description: "Word document with Myanmar font" },
+  { value: "srt", label: "SRT", description: "Subtitle cues" },
+  { value: "txt", label: "TXT", description: "Plain text" },
+  { value: "json", label: "JSON", description: "Full metadata" },
+  { value: "docx", label: "DOCX", description: "Noto Sans MM" },
 ];
 
-export default function ExportModal({ jobId, runId, onClose, onExported, notify }: Props) {
+export default function ExportModal({
+  jobId,
+  runId,
+  segmentCount,
+  fileName,
+  onClose,
+  onExported,
+  notify,
+}: Props) {
   const [format, setFormat] = useState<ExportFormat>("srt");
   const [encoding, setEncoding] = useState<Encoding>("unicode");
   const [useEdited, setUseEdited] = useState(true);
@@ -46,7 +57,7 @@ export default function ExportModal({ jobId, runId, onClose, onExported, notify 
 
   const handleExport = async () => {
     if (!path.trim()) {
-      notify("error", "Choose a save location first.");
+      notify("error", "Choose a destination file first.");
       return;
     }
     let finalPath = path.trim();
@@ -75,18 +86,30 @@ export default function ExportModal({ jobId, runId, onClose, onExported, notify 
   };
 
   return (
-    <div className="modal-backdrop" role="dialog" aria-modal="true" aria-label="Export transcript">
-      <div className="modal">
-        <div className="modal-header">
-          <h2>Export transcript</h2>
-          <button type="button" className="btn ghost small" onClick={onClose} disabled={busy}>
-            Close
+    <div className="modal-scrim" role="dialog" aria-modal="true" aria-label="Export transcript">
+      <div className="modal-card export-modal">
+        <div className="modal-head">
+          <div>
+            <h2>Export transcript</h2>
+            <p className="modal-sub">
+              Save {segmentCount} segment{segmentCount === 1 ? "" : "s"} from {fileName} to your
+              computer.
+            </p>
+          </div>
+          <button
+            type="button"
+            className="icon-btn"
+            onClick={onClose}
+            disabled={busy}
+            aria-label="Close export dialog"
+          >
+            <Icon name="close" size={16} />
           </button>
         </div>
 
         <div className="modal-body">
-          <fieldset className="option-group">
-            <legend>Format</legend>
+          <section className="form-section">
+            <h3 className="form-section-title">Export format</h3>
             <div className="format-grid">
               {FORMATS.map((item) => (
                 <button
@@ -96,103 +119,138 @@ export default function ExportModal({ jobId, runId, onClose, onExported, notify 
                   onClick={() => setFormat(item.value)}
                 >
                   <strong>{item.label}</strong>
-                  <span className="muted">{item.description}</span>
+                  <span>{item.description}</span>
                 </button>
               ))}
             </div>
-          </fieldset>
+          </section>
 
-          <fieldset className="option-group">
-            <legend>Script &amp; text source</legend>
-            <div className="row gap wrap">
-              <label className="field">
-                <span className="field-label">Encoding</span>
-                <select
-                  value={encoding}
-                  onChange={(event) => setEncoding(event.target.value as Encoding)}
+          <div className="form-two-col">
+            <section className="form-section">
+              <h3 className="form-section-title">Output script</h3>
+              <div className="radio-list">
+                <button
+                  type="button"
+                  className={`radio-card ${encoding === "unicode" ? "active" : ""}`}
+                  onClick={() => setEncoding("unicode")}
                 >
-                  <option value="unicode">Unicode (recommended)</option>
-                  <option value="zawgyi">Zawgyi (legacy viewers)</option>
-                </select>
-              </label>
-              <label className="field">
-                <span className="field-label">Segment text</span>
-                <select
-                  value={useEdited ? "edited" : "raw"}
-                  onChange={(event) => setUseEdited(event.target.value === "edited")}
+                  <span className="radio-dot" aria-hidden="true" />
+                  <span>Myanmar Unicode (recommended)</span>
+                </button>
+                <button
+                  type="button"
+                  className={`radio-card ${encoding === "zawgyi" ? "active" : ""}`}
+                  onClick={() => setEncoding("zawgyi")}
                 >
-                  <option value="edited">Edited text when available</option>
-                  <option value="raw">Raw model output only</option>
-                </select>
-              </label>
-            </div>
-          </fieldset>
+                  <span className="radio-dot" aria-hidden="true" />
+                  <span>Zawgyi (legacy viewers)</span>
+                </button>
+              </div>
+            </section>
 
-          <fieldset className="option-group">
-            <legend>Include</legend>
+            <section className="form-section">
+              <h3 className="form-section-title">Text source</h3>
+              <div className="radio-list">
+                <button
+                  type="button"
+                  className={`radio-card ${useEdited ? "active" : ""}`}
+                  onClick={() => setUseEdited(true)}
+                >
+                  <span className="radio-dot" aria-hidden="true" />
+                  <span>Edited text when available</span>
+                </button>
+                <button
+                  type="button"
+                  className={`radio-card ${!useEdited ? "active" : ""}`}
+                  onClick={() => setUseEdited(false)}
+                >
+                  <span className="radio-dot" aria-hidden="true" />
+                  <span>Raw model output only</span>
+                </button>
+              </div>
+            </section>
+          </div>
+
+          <section className="form-section">
+            <h3 className="form-section-title">Formatting options</h3>
             <div className="checkbox-grid">
-              <label className="toggle">
+              <label className="checkbox-item">
                 <input
                   type="checkbox"
                   checked={includeMetadata}
                   onChange={(event) => setIncludeMetadata(event.target.checked)}
                 />
-                <span>Metadata header</span>
+                <span className="checkbox-box" aria-hidden="true">
+                  <Icon name="check" size={12} />
+                </span>
+                <span>Include metadata header</span>
               </label>
-              <label className="toggle">
+              <label className="checkbox-item">
                 <input
                   type="checkbox"
                   checked={includeTimestamps}
                   onChange={(event) => setIncludeTimestamps(event.target.checked)}
                 />
-                <span>Timestamps</span>
+                <span className="checkbox-box" aria-hidden="true">
+                  <Icon name="check" size={12} />
+                </span>
+                <span>Include timestamps</span>
               </label>
-              <label className="toggle">
+              <label className="checkbox-item">
                 <input
                   type="checkbox"
                   checked={includeSpeakers}
                   onChange={(event) => setIncludeSpeakers(event.target.checked)}
                 />
-                <span>Speaker labels</span>
+                <span className="checkbox-box" aria-hidden="true">
+                  <Icon name="check" size={12} />
+                </span>
+                <span>Include speaker labels</span>
               </label>
-              <label className="toggle">
+              <label className="checkbox-item">
                 <input
                   type="checkbox"
                   checked={cleanup}
                   onChange={(event) => setCleanup(event.target.checked)}
                 />
-                <span>Clean whitespace / punctuation</span>
+                <span className="checkbox-box" aria-hidden="true">
+                  <Icon name="check" size={12} />
+                </span>
+                <span>Clean whitespace &amp; punctuation</span>
               </label>
             </div>
-          </fieldset>
+          </section>
 
-          <div className="row gap">
-            <label className="field grow">
-              <span className="field-label">Save to</span>
+          <section className="form-section">
+            <h3 className="form-section-title">Destination file</h3>
+            <div className="dest-row">
               <input
                 type="text"
+                className="mono dest-input"
                 value={path}
                 readOnly
                 placeholder="Choose a destination file…"
               />
-            </label>
-            <button type="button" className="btn secondary" onClick={() => void choosePath()}>
-              Choose…
-            </button>
-          </div>
+              <button type="button" className="btn btn-secondary" onClick={() => void choosePath()}>
+                <Icon name="folder" size={15} />
+                Browse…
+              </button>
+            </div>
+          </section>
         </div>
 
-        <div className="modal-footer">
-          <button type="button" className="btn secondary" onClick={onClose} disabled={busy}>
+        <div className="modal-foot">
+          <button type="button" className="btn btn-secondary" onClick={onClose} disabled={busy}>
             Cancel
           </button>
           <button
             type="button"
-            className="btn primary"
+            className="btn btn-primary"
             onClick={() => void handleExport()}
             disabled={busy || !path}
           >
-            {busy ? "Exporting…" : `Export ${format.toUpperCase()}`}
+            <Icon name="download" size={15} />
+            {busy ? "Exporting…" : "Confirm export"}
           </button>
         </div>
       </div>

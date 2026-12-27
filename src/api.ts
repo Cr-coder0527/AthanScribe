@@ -186,11 +186,12 @@ export function formatBytes(bytes: number | null): string {
   return unit === 0 ? `${value} B` : `${value.toFixed(value >= 100 ? 0 : 1)} ${units[unit]}`;
 }
 
-/** Format an epoch-millisecond timestamp for the job history list. */
+/** Format an epoch-millisecond timestamp as `YYYY-MM-DD HH:mm` for job history. */
 export function formatDateTime(epochMs: number): string {
   const date = new Date(epochMs);
   if (Number.isNaN(date.getTime())) return "—";
-  return date.toLocaleString();
+  const pad = (value: number) => String(value).padStart(2, "0");
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`;
 }
 
 export function basename(path: string): string {

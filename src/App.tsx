@@ -1,9 +1,10 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 
-import { api, errorMessage, formatBytes } from "./api";
+import { api, basename, errorMessage, formatBytes } from "./api";
 import logo from "./assets/logo.png";
 import AudioDropzone from "./components/AudioDropzone";
 import ExportModal from "./components/ExportModal";
+import Icon from "./components/Icon";
 import JobProgressBar from "./components/JobProgressBar";
 import JobsHistory from "./components/JobsHistory";
 import ModelsView from "./components/ModelsView";
@@ -29,6 +30,90 @@ const TERMINAL_STAGES: PipelineStage[] = ["completed", "failed", "cancelled"];
 
 function isTerminal(stage: PipelineStage): boolean {
   return TERMINAL_STAGES.includes(stage);
+}
+
+function WorkspacePlaceholder({
+  running,
+  progress,
+  fileName,
+}: {
+  running: boolean;
+  progress: ProgressEvent | null;
+  fileName: string | null;
+}) {
+  return (
+    <>
+      <header className="workspace-head">
+        <div>
+          <h1>Transcript workspace</h1>
+          <p className="workspace-sub">
+            Segments appear automatically once chunk merging and persistence finish.
+          </p>
+        </div>
+        <button type="button" className="btn btn-secondary workspace-export-disabled" disabled>
+          <Icon name="upload" size={15} />
+          Export…
+        </button>
+      </header>
+
+      <div className="workspace-placeholder">
+        <div className="placeholder-hero">
+          <span className="placeholder-icon">
+            <Icon name={running ? "waveform" : "fileAudio"} size={26} />
+          </span>
+          <h2>{running ? "Transcribing audio locally…" : "No transcript open yet"}</h2>
+          <p>
+            {running ? (
+              <>
+                Processing{" "}
+                <strong className="mono">{fileName ? basename(fileName) : "audio file"}</strong>{" "}
+                on-device
+                {progress && progress.total_chunks > 0
+                  ? ` — chunk ${Math.min(progress.current_chunk, progress.total_chunks)} of ${progress.total_chunks} (${progress.percent}%)`
+                  : ""}
+                . You can cancel at any time, or browse completed transcripts in Jobs history while
+                this runs.
+              </>
+            ) : (
+              <>
+                Choose an audio file and start transcription from the Audio source panel, or open an
+                existing job from Jobs history to review and edit its transcript here.
+              </>
+            )}
+          </p>
+        </div>
+
+        <div className="placeholder-info-grid">
+          <div className="placeholder-info-card">
+            <span className="placeholder-info-icon">
+              <Icon name="fileAudio" size={17} />
+            </span>
+            <div>
+              <h3>Audio probing state</h3>
+              <p>
+                When a new file is picked, AthanScribe displays <strong>Probing duration…</strong>{" "}
+                before enabling Start transcription. Missing probes or unsupported formats show a
+                clear message instead of failing silently.
+              </p>
+            </div>
+          </div>
+          <div className="placeholder-info-card placeholder-info-ruby">
+            <span className="placeholder-info-icon">
+              <Icon name="alertTriangle" size={17} />
+            </span>
+            <div>
+              <h3>Sidecar error handling</h3>
+              <p>
+                Missing model weights, checksum mismatches, or missing Python sidecars surface
+                inline with clear recovery guidance — ONNX CTC models with a vocab file run natively
+                without Python.
+              </p>
+            </div>
+          </div>
+        </div>
+      </div>
+    </>
+  );
 }
 
 export default function App() {
@@ -60,9 +145,12 @@ export default function App() {
   const [starting, setStarting] = useState(false);
   const [exportOpen, setExportOpen] = useState(false);
 
-  const notify = useCallback((kind: ToastData["kind"], message: string) => {
-    setToast({ kind, message });
-  }, []);
+  const notify = useCallback(
+    (kind: ToastData["kind"], message: string, title?: string) => {
+      setToast({ kind, message, title });
+    },
+    [],
+  );
 
   useEffect(() => {
     selectedJobIdRef.current = selectedJobId;
@@ -70,7 +158,7 @@ export default function App() {
 
   useEffect(() => {
     if (!toast) return;
-    const timer = window.setTimeout(() => setToast(null), 6000);
+    const timer = window.setTimeout(() => setToast(null), 7000);
     return () => window.clearTimeout(timer);
   }, [toast]);
 
@@ -79,7 +167,7 @@ export default function App() {
     try {
       setJobs(await api.listJobs());
     } catch (error) {
-      notify("error", `Could not load jobs: ${errorMessage(error)}`);
+      notify("error", errorMessage(error), "Could not load jobs");
     } finally {
       setJobsLoading(false);
     }
@@ -89,7 +177,7 @@ export default function App() {
     try {
       setModels(await api.listModels());
     } catch (error) {
-      notify("error", `Could not load models: ${errorMessage(error)}`);
+      notify("error", errorMessage(error), "Could not load models");
     }
   }, [notify]);
 
@@ -102,7 +190,7 @@ export default function App() {
         setTab("workspace");
         setExportOpen(false);
       } catch (error) {
-        notify("error", `Could not load transcript: ${errorMessage(error)}`);
+        notify("error", errorMessage(error), "Could not load transcript");
       }
     },
     [notify],
@@ -113,7 +201,7 @@ export default function App() {
       try {
         setInfo(await api.appInfo());
       } catch (error) {
-        notify("error", `Backend unavailable: ${errorMessage(error)}`);
+        notify("error", errorMessage(error), "Backend unavailable");
       }
     })();
     void refreshJobs();
@@ -143,9 +231,13 @@ export default function App() {
             });
             void refreshJobs();
             if (stage === "failed") {
-              notify("error", `Transcription failed: ${payload.event.message ?? "unknown error"}`);
+              notify(
+                "error",
+                payload.event.message ?? "unknown error",
+                "Transcription failed",
+              );
             } else if (stage === "cancelled") {
-              notify("info", "Transcription cancelled.");
+              notify("info", "The transcription job was stopped.", "Transcription cancelled");
             }
             if (selectedJobIdRef.current === payload.job_id) {
               void openJob(payload.job_id);
@@ -175,17 +267,21 @@ export default function App() {
             });
             void refreshModels();
             if (payload.success) {
-              notify("success", `Model installed${payload.model ? `: ${payload.model.name}` : ""}.`);
+              notify(
+                "success",
+                payload.model ? payload.model.name : payload.model_id,
+                "Model installed",
+              );
             } else if ((payload.error ?? "").toLowerCase().includes("cancel")) {
-              notify("info", "Model download cancelled.");
+              notify("info", "The download was cancelled.", "Model download cancelled");
             } else {
-              notify("error", `Model download failed: ${payload.error ?? "unknown error"}`);
+              notify("error", payload.error ?? "unknown error", "Model download failed");
             }
           }),
         );
       } catch (error) {
         if (active) {
-          notify("error", `Could not subscribe to backend events: ${errorMessage(error)}`);
+          notify("error", errorMessage(error), "Could not subscribe to backend events");
         }
       }
     })();
@@ -208,12 +304,12 @@ export default function App() {
       try {
         setAudioProbe(await api.probeAudioFile(path));
       } catch (error) {
-        notify("error", `Could not probe audio file: ${errorMessage(error)}`);
+        notify("error", errorMessage(error), "Could not probe audio file");
       } finally {
         setProbing(false);
       }
     } catch (error) {
-      notify("error", `Could not open file picker: ${errorMessage(error)}`);
+      notify("error", errorMessage(error), "Could not open file picker");
     }
   };
 
@@ -242,7 +338,7 @@ export default function App() {
       setTab("workspace");
       await refreshJobs();
     } catch (error) {
-      notify("error", `Could not start transcription: ${errorMessage(error)}`);
+      notify("error", errorMessage(error), "Could not start transcription");
     } finally {
       setStarting(false);
     }
@@ -253,10 +349,10 @@ export default function App() {
     try {
       const cancelled = await api.cancelJob(activeJobId);
       if (!cancelled) {
-        notify("info", "Job is no longer running.");
+        notify("info", "Job is no longer running.", "Nothing to cancel");
       }
     } catch (error) {
-      notify("error", `Could not cancel job: ${errorMessage(error)}`);
+      notify("error", errorMessage(error), "Could not cancel job");
     }
   };
 
@@ -275,11 +371,11 @@ export default function App() {
   const handleRegisterCustomModel = async (spec: CustomModelSpec): Promise<boolean> => {
     try {
       const model = await api.registerCustomModel(spec);
-      notify("success", `Registered custom model: ${model.name}`);
+      notify("success", `${model.name} is ready to select as an engine.`, "Custom model registered");
       await refreshModels();
       return true;
     } catch (error) {
-      notify("error", `Could not register custom model: ${errorMessage(error)}`);
+      notify("error", errorMessage(error), "Could not register custom model");
       return false;
     }
   };
@@ -289,16 +385,20 @@ export default function App() {
       const removed = await api.removeCustomModel(modelId);
       if (!removed) {
         const message = "Model was not found in the database.";
-        notify("error", message);
+        notify("error", message, "Could not remove custom model");
         return { ok: false, error: message };
       }
-      notify("success", "Custom model removed.");
+      notify(
+        "success",
+        "The registration was removed; local files were not changed.",
+        "Custom model removed",
+      );
       await refreshModels();
       setModelChoice((current) => (current === modelId ? "mock" : current));
       return { ok: true };
     } catch (error) {
       const message = errorMessage(error);
-      notify("error", `Could not remove custom model: ${message}`);
+      notify("error", message, "Could not remove custom model");
       return { ok: false, error: message };
     }
   };
@@ -308,14 +408,15 @@ export default function App() {
       const result = await api.uninstallModel(modelId);
       notify(
         "success",
-        `Uninstalled ${result.model.name} (freed ${formatBytes(result.freed_bytes)}).`,
+        `${result.model.name} — freed ${formatBytes(result.freed_bytes)}. Transcripts were kept.`,
+        "Model uninstalled",
       );
       await refreshModels();
       setModelChoice((current) => (current === modelId ? "mock" : current));
       return { ok: true };
     } catch (error) {
       const message = errorMessage(error);
-      notify("error", `Could not uninstall model: ${message}`);
+      notify("error", message, "Could not uninstall model");
       return { ok: false, error: message };
     }
   };
@@ -335,7 +436,7 @@ export default function App() {
         delete next[modelId];
         return next;
       });
-      notify("error", `Could not start model download: ${errorMessage(error)}`);
+      notify("error", errorMessage(error), "Could not start model download");
     }
   };
 
@@ -343,7 +444,7 @@ export default function App() {
     try {
       await api.cancelModelDownload(modelId);
     } catch (error) {
-      notify("error", `Could not cancel download: ${errorMessage(error)}`);
+      notify("error", errorMessage(error), "Could not cancel download");
     }
   };
 
@@ -355,124 +456,140 @@ export default function App() {
 
   const installedModels = models.filter((model) => model.installed).length;
   const activeModelIds = Object.values(activeModelJobs);
+  const running = Boolean(activeJobId);
 
   return (
-    <div className="shell">
-      <header className="topbar">
-        <div className="brand">
-          <img className="brand-mark" src={logo} alt="" aria-hidden="true" />
-          <div>
-            <h1>AthanScribe</h1>
-            <span className="muted">{info ? `v${info.version}` : "Burmese speech-to-text"}</span>
+    <div className="app-shell">
+      <header className="app-header">
+        <div className="brand-block">
+          <img className="brand-logo" src={logo} alt="AthanScribe logo" />
+          <div className="brand-text">
+            <span className="brand-name">AthanScribe</span>
+            {info && <span className="version-pill mono">v{info.version}</span>}
           </div>
         </div>
 
-        <nav className="tabs" role="tablist" aria-label="Views">
+        <nav className="nav-pills" role="tablist" aria-label="Primary navigation">
           <button
             type="button"
             role="tab"
             aria-selected={tab === "workspace"}
-            className={tab === "workspace" ? "tab active" : "tab"}
+            className={`nav-pill ${tab === "workspace" ? "active" : ""}`}
             onClick={() => setTab("workspace")}
           >
+            <Icon name="waveform" size={16} />
             Transcribe
           </button>
           <button
             type="button"
             role="tab"
             aria-selected={tab === "jobs"}
-            className={tab === "jobs" ? "tab active" : "tab"}
+            className={`nav-pill ${tab === "jobs" ? "active" : ""}`}
             onClick={() => {
               setTab("jobs");
               void refreshJobs();
             }}
           >
+            <Icon name="history" size={16} />
             Jobs
-            {jobs.length > 0 && <span className="tab-count">{jobs.length}</span>}
           </button>
           <button
             type="button"
             role="tab"
             aria-selected={tab === "models"}
-            className={tab === "models" ? "tab active" : "tab"}
+            className={`nav-pill ${tab === "models" ? "active" : ""}`}
             onClick={() => {
               setTab("models");
               void refreshModels();
             }}
           >
+            <Icon name="cube" size={16} />
             Models
           </button>
         </nav>
+
+        <div className="header-status">
+          <Icon name="lock" size={14} className="header-status-icon" />
+          <span>Offline · Local SQLite</span>
+        </div>
       </header>
 
-      <main className="content">
+      <main className="app-main">
         {tab === "workspace" && (
-          <div className="stack">
-            <AudioDropzone
-              filePath={audioPath}
-              probe={audioProbe}
-              probing={probing}
-              models={models}
-              modelChoice={modelChoice}
-              starting={starting}
-              onPick={() => void handlePickAudio()}
-              onClear={() => {
-                setAudioPath(null);
-                setAudioProbe(null);
-              }}
-              onModelChoice={setModelChoice}
-              onStart={() => void handleStartJob()}
-            />
-
-            {progressToShow && (
-              <JobProgressBar
-                progress={progressToShow}
-                canCancel={Boolean(activeJobId)}
-                onCancel={() => void handleCancelJob()}
+          <div className="workspace-grid">
+            <aside className="rail">
+              <AudioDropzone
+                filePath={audioPath}
+                probe={audioProbe}
+                probing={probing}
+                models={models}
+                modelChoice={modelChoice}
+                starting={starting}
+                locked={running}
+                onPick={() => void handlePickAudio()}
+                onClear={() => {
+                  setAudioPath(null);
+                  setAudioProbe(null);
+                }}
+                onModelChoice={setModelChoice}
+                onStart={() => void handleStartJob()}
               />
-            )}
 
-            {transcript ? (
-              <TranscriptEditor
-                transcript={transcript}
-                onSegmentUpdated={handleSegmentUpdated}
-                notify={notify}
-                onOpenExport={() => setExportOpen(true)}
-              />
-            ) : (
-              <section className="card">
-                <p className="empty-state">
-                  Start a transcription or open a job from the <strong>Jobs</strong> tab to edit its
-                  transcript here.
-                </p>
-              </section>
-            )}
+              {progressToShow && (
+                <JobProgressBar
+                  progress={progressToShow}
+                  canCancel={Boolean(activeJobId)}
+                  onCancel={() => void handleCancelJob()}
+                />
+              )}
+            </aside>
+
+            <section className="workspace-main">
+              {transcript ? (
+                <TranscriptEditor
+                  transcript={transcript}
+                  onSegmentUpdated={handleSegmentUpdated}
+                  notify={notify}
+                  onOpenExport={() => setExportOpen(true)}
+                />
+              ) : (
+                <WorkspacePlaceholder
+                  running={running}
+                  progress={progressToShow}
+                  fileName={audioPath}
+                />
+              )}
+            </section>
           </div>
         )}
 
         {tab === "jobs" && (
-          <JobsHistory
-            jobs={jobs}
-            loading={jobsLoading}
-            onOpenJob={(jobId) => void openJob(jobId)}
-            onRefresh={() => void refreshJobs()}
-          />
+          <div className="page">
+            <JobsHistory
+              jobs={jobs}
+              loading={jobsLoading}
+              onOpenJob={(jobId) => void openJob(jobId)}
+              onRefresh={() => void refreshJobs()}
+            />
+          </div>
         )}
 
         {tab === "models" && (
-          <ModelsView
-            models={models}
-            progress={downloadProgress}
-            downloading={downloading}
-            onDownload={(modelId) => void handleDownloadModel(modelId)}
-            onCancel={(modelId) => void handleCancelDownload(modelId)}
-            onRefresh={handleRefreshModels}
-            onRegisterCustom={handleRegisterCustomModel}
-            onRemoveCustom={handleRemoveCustomModel}
-            onUninstall={handleUninstallModel}
-            activeModelIds={activeModelIds}
-            notify={notify}
-          />
+          <div className="page">
+            <ModelsView
+              models={models}
+              progress={downloadProgress}
+              downloading={downloading}
+              activeModelIds={activeModelIds}
+              onDownload={(modelId) => void handleDownloadModel(modelId)}
+              onCancel={(modelId) => void handleCancelDownload(modelId)}
+              onRefresh={handleRefreshModels}
+              onRegisterCustom={handleRegisterCustomModel}
+              onRemoveCustom={handleRemoveCustomModel}
+              onUninstall={handleUninstallModel}
+              notify={notify}
+            />
+          </div>
         )}
       </main>
 
@@ -480,19 +597,21 @@ export default function App() {
         <ExportModal
           jobId={transcript.job.id}
           runId={transcript.run_id}
+          segmentCount={transcript.segments.length}
+          fileName={basename(transcript.job.source_path)}
           onClose={() => setExportOpen(false)}
-          onExported={(path) => notify("success", `Exported to ${path}`)}
+          onExported={(path) => notify("success", path, "Export saved")}
           notify={notify}
         />
       )}
 
       <Toast toast={toast} onDismiss={() => setToast(null)} />
 
-      <footer className="footer muted">
-        <span className="burmese-sample">မင်္ဂလာပါ — AthanScribe</span>
-        <span>
-          {installedModels} model{installedModels === 1 ? "" : "s"} installed · MockTranscriber
-          ready
+      <footer className="app-footer">
+        <span className="footer-burmese">မင်္ဂလာပါ — AthanScribe</span>
+        <span className="footer-meta">
+          {installedModels} model{installedModels === 1 ? "" : "s"} installed · Local data stored on
+          this device
         </span>
       </footer>
     </div>

@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 
 import { api, basename, errorMessage, formatTimestamp } from "../api";
 import type { Encoding, JobTranscript, TranscriptSegment } from "../types";
+import Icon from "./Icon";
 import type { ToastData } from "./Toast";
 
 interface Props {
@@ -28,6 +29,7 @@ function SegmentRow({
   onUpdated: (segment: TranscriptSegment) => void;
   notify: Notify;
 }) {
+  const [editing, setEditing] = useState(false);
   const [draft, setDraft] = useState(segment.edited_text ?? segment.raw_text);
   const [speakerDraft, setSpeakerDraft] = useState(segment.speaker ?? "");
   const [saving, setSaving] = useState(false);
@@ -40,9 +42,10 @@ function SegmentRow({
     setSpeakerDraft(segment.speaker ?? "");
   }, [segment.speaker]);
 
-  const editable = encoding === "unicode" && !showRaw;
+  const canEdit = encoding === "unicode" && !showRaw;
   const dirty = draft !== (segment.edited_text ?? segment.raw_text);
   const hasEdit = segment.edited_text !== null;
+  const indexLabel = String(segment.chunk_index + 1).padStart(3, "0");
 
   const saveText = async () => {
     setSaving(true);
@@ -50,7 +53,8 @@ function SegmentRow({
       const nextEdited = draft === segment.raw_text ? null : draft;
       const updated = await api.updateSegmentText(segment.id, nextEdited);
       onUpdated(updated);
-      notify("success", `Segment ${segment.chunk_index + 1} saved`);
+      setEditing(false);
+      notify("success", `Segment ${indexLabel} saved`);
     } catch (error) {
       notify("error", `Could not save segment: ${errorMessage(error)}`);
     } finally {
@@ -63,12 +67,19 @@ function SegmentRow({
     try {
       const updated = await api.updateSegmentText(segment.id, null);
       onUpdated(updated);
-      notify("success", `Segment ${segment.chunk_index + 1} reset to raw text`);
+      setDraft(updated.raw_text);
+      setEditing(false);
+      notify("success", `Segment ${indexLabel} reset to raw text`);
     } catch (error) {
       notify("error", `Could not reset segment: ${errorMessage(error)}`);
     } finally {
       setSaving(false);
     }
+  };
+
+  const cancelEdit = () => {
+    setDraft(segment.edited_text ?? segment.raw_text);
+    setEditing(false);
   };
 
   const saveSpeaker = async () => {
@@ -78,7 +89,7 @@ function SegmentRow({
     try {
       const updated = await api.updateSegmentSpeaker(segment.id, normalized);
       onUpdated(updated);
-      notify("success", `Speaker updated for segment ${segment.chunk_index + 1}`);
+      notify("success", `Speaker updated for segment ${indexLabel}`);
     } catch (error) {
       notify("error", `Could not save speaker: ${errorMessage(error)}`);
     }
@@ -95,86 +106,126 @@ function SegmentRow({
   };
 
   return (
-    <li className={`segment-row ${hasEdit ? "edited" : ""}`}>
+    <li className={`segment-card ${hasEdit ? "has-edit" : ""} ${editing ? "is-editing" : ""}`}>
       <div className="segment-meta">
+        <span className="mono seg-index">#{indexLabel}</span>
         <button
           type="button"
-          className="timestamp-btn"
+          className="timestamp-chip mono"
           onClick={copyTimestamp}
           title="Click to copy timestamp"
         >
-          {formatTimestamp(segment.start_ms)}
+          <span>{formatTimestamp(segment.start_ms)}</span>
+          <Icon name="copy" size={12} />
         </button>
-        <span className="muted timestamp-end">→ {formatTimestamp(segment.end_ms)}</span>
-        <span className="seq muted">#{segment.chunk_index + 1}</span>
-        {hasEdit && <span className="edited-flag">edited</span>}
-        {encoding === "zawgyi" && <span className="preview-flag">Zawgyi preview</span>}
-      </div>
+        <span className="mono seg-arrow">→ {formatTimestamp(segment.end_ms)}</span>
+        {hasEdit && !editing && <span className="pill badge-edited">Edited</span>}
+        {editing && <span className="pill badge-editing">Editing</span>}
+        {encoding === "zawgyi" && <span className="pill badge-warn">Zawgyi preview</span>}
+        {showRaw && <span className="pill badge-neutral">Raw output</span>}
 
-      <div className="segment-speaker">
-        <label className="field compact">
-          <span className="field-label">Speaker</span>
-          <input
-            type="text"
-            value={speakerDraft}
-            placeholder="Unassigned"
-            onChange={(event) => setSpeakerDraft(event.target.value)}
-            onBlur={() => void saveSpeaker()}
-            onKeyDown={(event) => {
-              if (event.key === "Enter") {
-                event.currentTarget.blur();
-              }
-            }}
-          />
-        </label>
-      </div>
-
-      <div className="segment-body">
-        {editable ? (
-          <>
-            <textarea
-              className="segment-editor"
-              value={draft}
-              rows={Math.min(6, Math.max(2, Math.ceil(draft.length / 70)))}
-              onChange={(event) => setDraft(event.target.value)}
-              spellCheck={false}
+        <div className="segment-meta-right">
+          {canEdit && !editing && (
+            <button
+              type="button"
+              className="icon-btn"
+              onClick={() => setEditing(true)}
+              title="Edit segment text"
+              aria-label={`Edit segment ${indexLabel}`}
+            >
+              <Icon name="edit" size={15} />
+            </button>
+          )}
+          <label className="speaker-field">
+            <span className="speaker-label">Speaker</span>
+            <input
+              type="text"
+              value={speakerDraft}
+              placeholder="Unassigned"
+              onChange={(event) => setSpeakerDraft(event.target.value)}
+              onBlur={() => void saveSpeaker()}
+              onKeyDown={(event) => {
+                if (event.key === "Enter") {
+                  event.currentTarget.blur();
+                }
+              }}
             />
-            <div className="segment-actions">
-              <button
-                type="button"
-                className="btn primary small"
-                onClick={() => void saveText()}
-                disabled={!dirty || saving}
-              >
-                {saving ? "Saving…" : "Save"}
-              </button>
-              {hasEdit && (
-                <button
-                  type="button"
-                  className="btn secondary small"
-                  onClick={() => void resetToRaw()}
-                  disabled={saving}
-                >
-                  Reset to raw
-                </button>
-              )}
-              <button
-                type="button"
-                className="btn ghost small"
-                onClick={() => setDraft(segment.raw_text)}
-                disabled={draft === segment.raw_text || saving}
-              >
-                Copy raw into editor
-              </button>
-            </div>
-          </>
-        ) : (
-          <div className="segment-preview" lang="my">
-            {viewedText}
-          </div>
-        )}
-        {showRaw && <p className="hint raw-hint">Viewing untouched raw text (read-only).</p>}
+          </label>
+        </div>
       </div>
+
+      {editing ? (
+        <div className="segment-edit">
+          <textarea
+            className="segment-textarea burmese"
+            value={draft}
+            rows={Math.min(8, Math.max(3, Math.ceil(draft.length / 68)))}
+            onChange={(event) => setDraft(event.target.value)}
+            spellCheck={false}
+            autoFocus
+          />
+          <div className="segment-actions">
+            <button
+              type="button"
+              className="btn btn-primary btn-sm"
+              onClick={() => void saveText()}
+              disabled={!dirty || saving}
+            >
+              <Icon name="save" size={14} />
+              {saving ? "Saving…" : "Save"}
+            </button>
+            <button
+              type="button"
+              className="btn btn-secondary btn-sm"
+              onClick={() => void resetToRaw()}
+              disabled={saving || !hasEdit}
+              title={hasEdit ? "Discard the edited text" : "No edits to reset"}
+            >
+              <Icon name="rotateCcw" size={14} />
+              Reset to raw
+            </button>
+            <button
+              type="button"
+              className="btn btn-secondary btn-sm"
+              onClick={() => setDraft(segment.raw_text)}
+              disabled={draft === segment.raw_text || saving}
+            >
+              <Icon name="copy" size={14} />
+              Copy raw into editor
+            </button>
+            <button
+              type="button"
+              className="btn btn-ghost btn-sm"
+              onClick={cancelEdit}
+              disabled={saving}
+            >
+              Cancel
+            </button>
+            <span className="segment-note">Raw model output preserved separately</span>
+          </div>
+        </div>
+      ) : (
+        <>
+          <p
+            className={`segment-text burmese ${canEdit ? "can-edit" : ""}`}
+            lang="my"
+            onClick={canEdit ? () => setEditing(true) : undefined}
+            title={canEdit ? "Click to edit" : undefined}
+          >
+            {viewedText || "—"}
+          </p>
+          {showRaw && (
+            <p className="segment-footnote">
+              Viewing untouched raw model output (read-only). Turn off “View raw text” to edit.
+            </p>
+          )}
+          {encoding === "zawgyi" && (
+            <p className="segment-footnote">
+              Zawgyi preview is read-only. Switch back to Unicode to edit this segment.
+            </p>
+          )}
+        </>
+      )}
     </li>
   );
 }
@@ -217,56 +268,74 @@ export default function TranscriptEditor({
   }, [encoding, showRaw, segments]);
 
   const runId = transcript.run_id;
+  const activeRun = transcript.runs.find((run) => run.id === runId);
+  const modelLabel = activeRun?.model_id ?? "MockTranscriber";
 
   return (
-    <section className="card transcript-editor">
-      <div className="card-header">
-        <div>
-          <h2>Transcript</h2>
-          <p className="muted transcript-sub">
-            {basename(transcript.job.source_path)} · {segments.length} segment
-            {segments.length === 1 ? "" : "s"}
-            {runId ? ` · run ${runId.slice(0, 8)}` : ""}
-          </p>
+    <>
+      <header className="workspace-head">
+        <div className="workspace-title-row">
+          <h1>{basename(transcript.job.source_path)}</h1>
+          <span className="pill pill-neutral">
+            {segments.length} segment{segments.length === 1 ? "" : "s"}
+          </span>
         </div>
-        <div className="transcript-toolbar">
-          <div className="segmented" role="group" aria-label="Display script">
-            <button
-              type="button"
-              className={encoding === "unicode" ? "active" : ""}
-              onClick={() => setEncoding("unicode")}
-            >
-              Unicode
-            </button>
-            <button
-              type="button"
-              className={encoding === "zawgyi" ? "active" : ""}
-              onClick={() => setEncoding("zawgyi")}
-            >
-              Zawgyi
-            </button>
-          </div>
-          <label className="toggle">
-            <input
-              type="checkbox"
-              checked={showRaw}
-              onChange={(event) => setShowRaw(event.target.checked)}
-            />
-            <span>View raw text</span>
-          </label>
+        <p className="workspace-sub">
+          Run: <span className="mono">{runId ? runId.slice(0, 12) : "—"}</span>
+          {" · "}Model: <span className="mono">{modelLabel}</span>
+        </p>
+      </header>
+
+      <div className="transcript-toolbar">
+        <div className="segmented" role="group" aria-label="Display script">
           <button
             type="button"
-            className="btn primary small"
-            onClick={onOpenExport}
-            disabled={!runId || segments.length === 0}
+            className={encoding === "unicode" ? "active" : ""}
+            onClick={() => setEncoding("unicode")}
           >
-            Export…
+            Unicode
+          </button>
+          <button
+            type="button"
+            className={encoding === "zawgyi" ? "active" : ""}
+            onClick={() => setEncoding("zawgyi")}
+          >
+            Zawgyi
           </button>
         </div>
+
+        <label className="toggle-pill">
+          <input
+            type="checkbox"
+            checked={showRaw}
+            onChange={(event) => setShowRaw(event.target.checked)}
+          />
+          <span className="toggle-pill-box" aria-hidden="true" />
+          <span>View raw text</span>
+        </label>
+
+        <button
+          type="button"
+          className="btn btn-primary"
+          onClick={onOpenExport}
+          disabled={!runId || segments.length === 0}
+        >
+          <Icon name="upload" size={15} />
+          Export…
+        </button>
       </div>
 
       {!runId || segments.length === 0 ? (
-        <p className="empty-state">No transcript segments for this job yet.</p>
+        <div className="empty-card">
+          <span className="empty-icon">
+            <Icon name="fileAudio" size={22} />
+          </span>
+          <h3>No transcript segments yet</h3>
+          <p>
+            Segments appear here after a transcription run completes its chunk merging and
+            persistence stage.
+          </p>
+        </div>
       ) : (
         <ul className="segment-list">
           {segments.map((segment) => {
@@ -286,6 +355,6 @@ export default function TranscriptEditor({
           })}
         </ul>
       )}
-    </section>
+    </>
   );
 }

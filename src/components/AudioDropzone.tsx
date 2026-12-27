@@ -1,5 +1,6 @@
-import { basename, formatDuration } from "../api";
-import type { AudioProbe, ModelMetadata } from "../types";
+import { basename, formatTimestamp } from "../api";
+import type { AudioProbe, ModelBackend, ModelMetadata } from "../types";
+import Icon from "./Icon";
 
 interface Props {
   filePath: string | null;
@@ -8,10 +9,48 @@ interface Props {
   models: ModelMetadata[];
   modelChoice: string;
   starting: boolean;
+  locked: boolean;
   onPick: () => void;
   onClear: () => void;
   onModelChoice: (value: string) => void;
   onStart: () => void;
+}
+
+function channelLabel(channels: number): string {
+  if (channels === 1) return "Mono (1 ch)";
+  if (channels === 2) return "Stereo (2 ch)";
+  return `${channels} ch`;
+}
+
+function formatLabel(probe: AudioProbe): string {
+  const name = probe.format_name.toLowerCase();
+  const codec = (probe.codec_name ?? "").toLowerCase();
+  let container = probe.format_name.split(",").pop()?.trim().toUpperCase() || "Audio";
+  if (name.includes("mp3")) container = "MP3";
+  else if (name.includes("wav")) container = "WAV";
+  else if (name.includes("flac")) container = "FLAC";
+  else if (name.includes("ogg")) container = "OGG";
+  else if (name.includes("mp4") || name.includes("mov")) container = "M4A";
+  if (codec && codec !== container.toLowerCase() && codec !== "pcm_s16le") {
+    return `${container} / ${codec.toUpperCase()}`;
+  }
+  return container;
+}
+
+function engineHint(modelChoice: string, models: ModelMetadata[]): string {
+  if (modelChoice === "mock") {
+    return "Deterministic offline sample output — no model weights or runtime needed.";
+  }
+  const model = models.find((item) => item.id === modelChoice);
+  if (!model) return "";
+  const backend: ModelBackend | null = model.backend;
+  if (backend === "onnx" && model.vocab_path) {
+    return "Native ONNX CTC runner with vocab.json — runs locally without Python.";
+  }
+  if (backend === "onnx") {
+    return "ONNX model without a vocab file — runs through the Python sidecar.";
+  }
+  return "Runs through the Python sidecar (python3 + backend packages).";
 }
 
 export default function AudioDropzone({
@@ -21,6 +60,7 @@ export default function AudioDropzone({
   models,
   modelChoice,
   starting,
+  locked,
   onPick,
   onClear,
   onModelChoice,
@@ -29,96 +69,122 @@ export default function AudioDropzone({
   const installedModels = models.filter((model) => model.installed);
 
   return (
-    <section className="card audio-dropzone">
-      <div className="card-header">
-        <h2>Audio source</h2>
-        <span className="muted">WAV · MP3 · M4A · FLAC · OGG</span>
-      </div>
-
-      {filePath ? (
-        <div className="file-summary">
-          <div className="file-icon" aria-hidden="true">
-            ♪
-          </div>
-          <div className="file-meta">
-            <strong className="file-name" title={filePath}>
-              {basename(filePath)}
-            </strong>
-            <span className="file-path" title={filePath}>
-              {filePath}
-            </span>
-            <span className="muted">
-              {probing
-                ? "Probing duration…"
-                : probe
-                  ? `${formatDuration(probe.duration_ms)} · ${probe.sample_rate} Hz · ${probe.channels} ch · ${probe.format_name}`
-                  : "Duration not available"}
-            </span>
-          </div>
-          <div className="file-actions">
-            <button type="button" className="btn secondary" onClick={onPick} disabled={starting}>
-              Change…
-            </button>
-            <button type="button" className="btn ghost" onClick={onClear} disabled={starting}>
-              Clear
-            </button>
-          </div>
+    <>
+      <section className="rail-section">
+        <div className="section-head">
+          <h2>Audio source</h2>
+          {locked ? (
+            <span className="muted small">Locked while running</span>
+          ) : filePath ? (
+            <div className="section-head-actions">
+              <button type="button" className="link-btn" onClick={onPick} disabled={starting}>
+                Change
+              </button>
+              <button type="button" className="link-btn muted" onClick={onClear} disabled={starting}>
+                Clear
+              </button>
+            </div>
+          ) : null}
         </div>
-      ) : (
-        <button type="button" className="dropzone-empty" onClick={onPick} disabled={starting}>
-          <span className="dropzone-glyph" aria-hidden="true">
-            ⇪
-          </span>
-          <span>
-            <strong>Choose an audio file</strong>
-            <span className="muted">Pick a local recording to transcribe</span>
-          </span>
-        </button>
-      )}
 
-      <div className="row gap">
-        <label className="field grow">
-          <span className="field-label">Transcription engine</span>
-          <select
-            value={modelChoice}
-            onChange={(event) => onModelChoice(event.target.value)}
-            disabled={starting}
-          >
-            <option value="mock">MockTranscriber (offline test output)</option>
-            {installedModels.map((model) => (
-              <option key={model.id} value={model.id}>
-                {model.name}
-                {model.source_kind !== "catalog" ? " (custom)" : ""}
-              </option>
-            ))}
-          </select>
-        </label>
-        <div className="start-area">
-          <button
-            type="button"
-            className="btn primary"
-            onClick={onStart}
-            disabled={!filePath || starting || probing}
-          >
-            {starting ? "Starting…" : "Start transcription"}
+        {filePath ? (
+          <div className="audio-card">
+            <div className="audio-file-row">
+              <div className="audio-file-icon">
+                <Icon name="fileAudio" size={18} />
+              </div>
+              <div className="audio-file-meta">
+                <strong title={filePath}>{basename(filePath)}</strong>
+                <span className="mono audio-path" title={filePath}>
+                  {filePath}
+                </span>
+              </div>
+            </div>
+            <div className="audio-detail-grid">
+              <div className="audio-detail">
+                <span className="detail-label">Duration</span>
+                <span className="mono detail-value">
+                  {probing ? "Probing…" : probe ? formatTimestamp(probe.duration_ms) : "—"}
+                </span>
+              </div>
+              <div className="audio-detail">
+                <span className="detail-label">Sample rate</span>
+                <span className="mono detail-value">
+                  {probe ? `${probe.sample_rate.toLocaleString("en-US")} Hz` : "—"}
+                </span>
+              </div>
+              <div className="audio-detail">
+                <span className="detail-label">Channels</span>
+                <span className="mono detail-value">
+                  {probe ? channelLabel(probe.channels) : "—"}
+                </span>
+              </div>
+              <div className="audio-detail">
+                <span className="detail-label">Format</span>
+                <span className="mono detail-value">{probe ? formatLabel(probe) : "—"}</span>
+              </div>
+            </div>
+          </div>
+        ) : (
+          <button type="button" className="audio-empty" onClick={onPick} disabled={locked || starting}>
+            <span className="audio-empty-icon">
+              <Icon name="upload" size={18} />
+            </span>
+            <span className="audio-empty-text">
+              <strong>Choose audio file</strong>
+              <span className="muted">WAV · MP3 · M4A · FLAC · OGG · WEBM</span>
+            </span>
           </button>
-        </div>
-      </div>
+        )}
+      </section>
 
-      {installedModels.length === 0 ? (
-        <p className="hint">
-          No local models installed yet — download one in the <strong>Models</strong> tab. ONNX CTC
-          models run natively (no Python); other backends use the Python sidecar
-          (<code>python3</code> plus the backend&apos;s packages). MockTranscriber always works
-          offline.
-        </p>
-      ) : (
-        <p className="hint">
-          ONNX CTC models with a vocabulary run natively (no Python). Other backends use the
-          Python sidecar (<code>python3</code> and backend packages; override with{" "}
-          <code>ATHANSCRIBE_PYTHON</code> / <code>ATHANSCRIBE_SIDECAR_SCRIPT</code>).
-        </p>
-      )}
-    </section>
+      <section className="rail-section">
+        <div className="section-head">
+          <h2>Transcription engine</h2>
+        </div>
+        <label className="field">
+          <span className="field-label">Installed model or test runner</span>
+          <div className="select-wrap">
+            <select
+              value={modelChoice}
+              onChange={(event) => onModelChoice(event.target.value)}
+              disabled={locked || starting}
+            >
+              <option value="mock">MockTranscriber (offline test output)</option>
+              {installedModels.map((model) => (
+                <option key={model.id} value={model.id}>
+                  {model.name}
+                  {model.source_kind !== "catalog" ? " (custom)" : ""}
+                </option>
+              ))}
+            </select>
+            <span className="select-caret">
+              <Icon name="chevronDown" size={14} />
+            </span>
+          </div>
+        </label>
+        <p className="field-hint">{engineHint(modelChoice, models)}</p>
+        {installedModels.length === 0 && (
+          <p className="field-hint">
+            No local models installed yet — download one in the <strong>Models</strong> tab, or
+            register a custom model.
+          </p>
+        )}
+
+        <button
+          type="button"
+          className={`btn btn-block ${locked ? "btn-in-progress" : "btn-primary"}`}
+          onClick={onStart}
+          disabled={!filePath || locked || starting || probing}
+        >
+          <Icon name={locked ? "hourglass" : "play"} size={14} />
+          {locked
+            ? "Transcription in progress…"
+            : starting
+              ? "Starting…"
+              : "Start transcription"}
+        </button>
+      </section>
+    </>
   );
 }
