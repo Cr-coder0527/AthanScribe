@@ -5,6 +5,9 @@ target/
 node_modules/
 dist/
 
+# Tauri generated files
+src-tauri/gen/
+
 # Local model files
 *.gguf
 *.onnx
