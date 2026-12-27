@@ -1289,6 +1289,27 @@ mod tests {
             .collect()
     }
 
+    /// Create a symlink portably; returns false when the platform refuses.
+    fn make_symlink(original: &Path, link: &Path) -> bool {
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(original, link).is_ok()
+        }
+        #[cfg(windows)]
+        {
+            if original.is_dir() {
+                std::os::windows::fs::symlink_dir(original, link).is_ok()
+            } else {
+                std::os::windows::fs::symlink_file(original, link).is_ok()
+            }
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = (original, link);
+            false
+        }
+    }
+
     fn test_entry(bytes: &[u8], sha256: Option<String>, url: &str) -> ModelCatalogEntry {
         ModelCatalogEntry {
             model_id: "test-model".to_string(),
@@ -2179,22 +2200,25 @@ mod tests {
         std::fs::write(outside.join("freococo.onnx"), b"weights").expect("outside file");
         let entry = find_model(model_id).expect("entry");
         let symlink_dir = model_install_dir(&models_dir, model_id);
-        std::os::unix::fs::symlink(&outside, &symlink_dir).expect("symlink");
-        let metadata = installed_metadata(
-            entry,
-            &outside.join("freococo.onnx"),
-            None,
-            "c".repeat(64),
-        );
-        db.save_model(&metadata).expect("save");
-        let err = uninstall_catalog_model(&db, model_id, &models_dir)
-            .expect_err("symlink refused");
-        assert!(matches!(err, CoreError::Model(message) if message.contains("symbolic link")));
-        assert!(outside.join("freococo.onnx").exists());
-        assert!(db.get_model(model_id).expect("row").installed);
+        if make_symlink(&outside, &symlink_dir) {
+            let metadata = installed_metadata(
+                entry,
+                &outside.join("freococo.onnx"),
+                None,
+                "c".repeat(64),
+            );
+            db.save_model(&metadata).expect("save");
+            let err = uninstall_catalog_model(&db, model_id, &models_dir)
+                .expect_err("symlink refused");
+            assert!(matches!(err, CoreError::Model(message) if message.contains("symbolic link")));
+            assert!(outside.join("freococo.onnx").exists());
+            assert!(db.get_model(model_id).expect("row").installed);
+            std::fs::remove_file(&symlink_dir).expect("remove symlink");
+        } else {
+            eprintln!("skipping symlink assertion: platform could not create a symlink");
+        }
 
         // Recorded model_path outside the expected install folder is refused.
-        std::fs::remove_file(&symlink_dir).expect("remove symlink");
         std::fs::create_dir_all(&symlink_dir).expect("target dir");
         let elsewhere = models_dir.join("other-model");
         std::fs::create_dir_all(&elsewhere).expect("other dir");
@@ -2218,7 +2242,7 @@ mod tests {
         std::fs::write(target.join("nested").join("b.bin"), vec![0u8; 50]).expect("b");
         let outside = work.path().join("outside.bin");
         std::fs::write(&outside, vec![0u8; 400]).expect("outside");
-        std::os::unix::fs::symlink(&outside, target.join("link.bin")).expect("symlink");
+        let _ = make_symlink(&outside, &target.join("link.bin"));
         assert_eq!(directory_size_bytes(&target), 150);
         assert_eq!(directory_size_bytes(&work.path().join("missing")), 0);
     }
