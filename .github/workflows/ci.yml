@@ -15,7 +15,10 @@ env:
 jobs:
   rust:
     name: Rust check and core tests
-    runs-on: ubuntu-22.04
+    # The prebuilt ONNX Runtime static library that `ort-sys` downloads needs
+    # glibc 2.38+ symbols (__isoc23_strtol*) and a GCC 13+ libstdc++
+    # (_M_replace_cold), which Ubuntu 22.04 does not provide; 24.04 does.
+    runs-on: ubuntu-24.04
     steps:
       # This repository uses the SHA-256 git object format. actions/checkout
       # v6+ detects it via the API and runs `git init --object-format=sha256`;
