@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 
 import { api, errorMessage } from "./api";
+import logo from "./assets/logo.png";
 import AudioDropzone from "./components/AudioDropzone";
 import ExportModal from "./components/ExportModal";
 import JobProgressBar from "./components/JobProgressBar";
@@ -295,9 +296,7 @@ export default function App() {
     <div className="shell">
       <header className="topbar">
         <div className="brand">
-          <span className="brand-mark" aria-hidden="true">
-            သ
-          </span>
+          <img className="brand-mark" src={logo} alt="" aria-hidden="true" />
           <div>
             <h1>AthanScribe</h1>
             <span className="muted">{info ? `v${info.version}` : "Burmese speech-to-text"}</span>
