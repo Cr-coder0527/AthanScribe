@@ -5,3 +5,4 @@ edition = "2024"
 
 [dependencies]
 athanscribe-core = { path = "../athanscribe-core" }
+tokio = { version = "1", features = ["rt"] }
