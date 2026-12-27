@@ -31,6 +31,8 @@ pub fn run() {
             commands::list_models,
             commands::register_custom_model,
             commands::remove_custom_model,
+            commands::get_model_install_info,
+            commands::uninstall_model,
             commands::download_model,
             commands::cancel_model_download,
             commands::probe_audio_file,

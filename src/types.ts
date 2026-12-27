@@ -134,6 +134,25 @@ export interface JobTranscript {
   segments: TranscriptSegment[];
 }
 
+export interface ModelInstallInfo {
+  installed: boolean;
+  deletable: boolean;
+  directory: string | null;
+  disk_bytes: number;
+  in_use: boolean;
+  busy_reason: string | null;
+}
+
+export interface UninstallResult {
+  model: ModelMetadata;
+  freed_bytes: number;
+}
+
+export interface ModelActionResult {
+  ok: boolean;
+  error?: string;
+}
+
 export interface AudioProbe {
   duration_ms: number;
   sample_rate: number;

@@ -901,6 +901,44 @@ textarea:focus {
 .model-actions {
   display: flex;
   justify-content: flex-end;
+  gap: 0.45rem;
+}
+
+.dialog-text {
+  font-size: 0.88rem;
+  line-height: 1.55;
+}
+
+.dialog-path {
+  font-size: 0.78rem;
+  color: var(--muted);
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  border-radius: 0.5rem;
+  padding: 0.45rem 0.55rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.15rem;
+  word-break: break-all;
+}
+
+.dialog-warning {
+  font-size: 0.82rem;
+  color: var(--warning);
+  background: color-mix(in srgb, var(--warning) 14%, transparent);
+  border-radius: 0.5rem;
+  padding: 0.45rem 0.55rem;
+  line-height: 1.45;
+}
+
+.dialog-error {
+  font-size: 0.82rem;
+  color: var(--danger);
+  background: var(--danger-soft);
+  border-radius: 0.5rem;
+  padding: 0.45rem 0.55rem;
+  line-height: 1.45;
+  word-break: break-word;
 }
 
 .model-badges {

@@ -134,6 +134,15 @@ pub struct InstalledModel {
     pub sha256: String,
 }
 
+/// Result of uninstalling a catalog model's downloaded files.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UninstallOutcome {
+    /// Updated catalog metadata (now `installed = false`).
+    pub model: ModelMetadata,
+    /// Bytes freed by deleting the installed model directory.
+    pub freed_bytes: u64,
+}
+
 /// User-supplied description of a custom (bring-your-own) model.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CustomModelSpec {
@@ -1066,6 +1075,163 @@ pub fn remove_custom_model(db: &Database, model_id: &str) -> Result<bool> {
     db.delete_model(model_id)
 }
 
+/// Install directory of a catalog model under `models_dir`.
+pub fn model_install_dir(models_dir: &Path, model_id: &str) -> PathBuf {
+    models_dir.join(model_dir_name(model_id))
+}
+
+/// Best-effort recursive size of regular files under `path`, in bytes.
+///
+/// Symlinks are not followed and unreadable entries are skipped.
+pub fn directory_size_bytes(path: &Path) -> u64 {
+    fn walk(path: &Path, total: &mut u64) {
+        let Ok(metadata) = std::fs::symlink_metadata(path) else {
+            return;
+        };
+        if metadata.file_type().is_symlink() {
+            return;
+        }
+        if metadata.is_file() {
+            *total = total.saturating_add(metadata.len());
+            return;
+        }
+        if metadata.is_dir() {
+            let Ok(entries) = std::fs::read_dir(path) else {
+                return;
+            };
+            for entry in entries.flatten() {
+                walk(&entry.path(), total);
+            }
+        }
+    }
+    let mut total = 0u64;
+    walk(path, &mut total);
+    total
+}
+
+/// Delete the downloaded files of an installed catalog model and reset its
+/// database row to the uninstalled state.
+///
+/// Safety rules:
+/// - only `catalog` rows can be uninstalled (custom models are removed with
+///   [`remove_custom_model`] and never delete user files);
+/// - the target is always `<models_dir>/<slug derived from model_id>`; it must
+///   resolve inside `models_dir`, be a real directory (not a symlink), and any
+///   existing recorded `model_path` must live inside that target directory;
+/// - a missing install directory counts as success (`freed_bytes = 0`);
+/// - deletion failures name the path and leave `installed = true`;
+/// - on success the row is saved with `installed = false` and `model_path`,
+///   `vocab_path`, `sha256` cleared. Runs, segments and transcripts are kept.
+pub fn uninstall_catalog_model(
+    db: &Database,
+    model_id: &str,
+    models_dir: &Path,
+) -> Result<UninstallOutcome> {
+    let mut model = db.get_model(model_id)?;
+    if model.source_kind != ModelSourceKind::Catalog {
+        return Err(CoreError::Model(format!(
+            "`{model_id}` is a custom model; use custom-model removal instead of uninstall"
+        )));
+    }
+    if !model.installed {
+        return Ok(UninstallOutcome {
+            model,
+            freed_bytes: 0,
+        });
+    }
+
+    let target_dir = model_install_dir(models_dir, model_id);
+    let target_meta = std::fs::symlink_metadata(&target_dir).ok();
+
+    if let Some(meta) = &target_meta {
+        if meta.file_type().is_symlink() {
+            return Err(CoreError::Model(format!(
+                "refusing to delete `{}` because it is a symbolic link",
+                target_dir.display()
+            )));
+        }
+        let canonical_models = std::fs::canonicalize(models_dir).map_err(|err| {
+            CoreError::Model(format!(
+                "could not resolve models directory `{}`: {err}",
+                models_dir.display()
+            ))
+        })?;
+        let canonical_target = std::fs::canonicalize(&target_dir).map_err(|err| {
+            CoreError::Model(format!(
+                "could not resolve model directory `{}`: {err}",
+                target_dir.display()
+            ))
+        })?;
+        if canonical_target == canonical_models
+            || !canonical_target.starts_with(&canonical_models)
+        {
+            return Err(CoreError::Model(format!(
+                "refusing to delete `{}` because it resolves outside the models directory `{}`",
+                canonical_target.display(),
+                canonical_models.display()
+            )));
+        }
+    }
+
+    if let Some(recorded) = model
+        .model_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|path| !path.is_empty())
+    {
+        let recorded_path = Path::new(recorded);
+        if recorded_path.exists() {
+            let canonical_recorded = std::fs::canonicalize(recorded_path).map_err(|err| {
+                CoreError::Model(format!(
+                    "could not resolve recorded model path `{}`: {err}",
+                    recorded_path.display()
+                ))
+            })?;
+            let canonical_target = match std::fs::canonicalize(&target_dir) {
+                Ok(target) => target,
+                Err(_) => {
+                    return Err(CoreError::Model(format!(
+                        "refusing to uninstall `{}`: recorded model path `{}` exists but the expected install folder `{}` is missing",
+                        model.name,
+                        recorded_path.display(),
+                        target_dir.display()
+                    )));
+                }
+            };
+            if !canonical_recorded.starts_with(&canonical_target) {
+                return Err(CoreError::Model(format!(
+                    "refusing to uninstall `{}`: recorded model path `{}` is outside the expected install folder `{}`",
+                    model.name,
+                    recorded_path.display(),
+                    target_dir.display()
+                )));
+            }
+        }
+    }
+
+    let mut freed_bytes = 0u64;
+    if target_meta.is_some() {
+        freed_bytes = directory_size_bytes(&target_dir);
+        std::fs::remove_dir_all(&target_dir).map_err(|err| {
+            CoreError::Model(format!(
+                "failed to delete model files at `{}`: {err}",
+                target_dir.display()
+            ))
+        })?;
+    }
+
+    model.installed = false;
+    model.model_path = None;
+    model.vocab_path = None;
+    model.sha256 = None;
+    db.save_model(&model)?;
+
+    Ok(UninstallOutcome {
+        model,
+        freed_bytes,
+    })
+}
+
 /// Split an `extra_args` string into arguments, honouring single/double quotes
 /// and backslash escapes (for example `--beam 5 --hotwords 'my words'`).
 pub fn parse_extra_args(input: &str) -> Vec<String> {
@@ -1880,5 +2046,180 @@ mod tests {
             Some(local_vocab.to_string_lossy().as_ref())
         );
         assert_eq!(after.sha256.as_deref(), Some("a".repeat(64).as_str()));
+    }
+
+    fn seed_installed_model(
+        db: &Database,
+        models_dir: &Path,
+        model_id: &str,
+    ) -> (ModelMetadata, PathBuf) {
+        register_catalog(db).expect("register catalog");
+        let entry = find_model(model_id).expect("catalog entry");
+        let directory = model_install_dir(models_dir, model_id);
+        std::fs::create_dir_all(&directory).expect("model dir");
+        let primary = directory.join(entry.filename.clone());
+        std::fs::write(&primary, payload(1_000)).expect("primary");
+        let vocab = directory.join("vocab.json");
+        std::fs::write(&vocab, b"{\"<blank>\": 0}").expect("vocab");
+        std::fs::write(directory.join("leftover.part"), b"temp").expect("part");
+        std::fs::create_dir_all(directory.join("sub")).expect("subdir");
+        std::fs::write(directory.join("sub").join("extra.bin"), b"extra").expect("extra");
+        let metadata = installed_metadata(entry, &primary, Some(&vocab), "b".repeat(64));
+        db.save_model(&metadata).expect("save installed");
+        (metadata, directory)
+    }
+
+    #[test]
+    fn uninstall_catalog_model_deletes_files_and_resets_row_without_touching_history() {
+        let db = Database::open_in_memory().expect("open");
+        let work = TempWorkDir::new("athanscribe-uninstall").expect("temp dir");
+        let model_id = "thura2/freococo-myanmar-asr-onnx";
+        let (installed, directory) = seed_installed_model(&db, work.path(), model_id);
+        assert!(directory.exists());
+
+        // Transcript history referencing this model.
+        let job = db.create_job("/audio/khutba.mp3").expect("job");
+        let run = db.create_run(&job.id, Some(model_id)).expect("run");
+        let segment = db
+            .insert_segment(&run.id, None, 0, 0, 1_000, "မင်္ဂလာပါ")
+            .expect("segment");
+
+        let expected_size = directory_size_bytes(&directory);
+        assert!(expected_size >= 1_000 + 14 + 4 + 5);
+
+        let outcome = uninstall_catalog_model(&db, model_id, work.path()).expect("uninstall");
+        assert_eq!(outcome.freed_bytes, expected_size);
+        assert!(!directory.exists());
+        assert!(!outcome.model.installed);
+        assert!(outcome.model.model_path.is_none());
+        assert!(outcome.model.vocab_path.is_none());
+        assert!(outcome.model.sha256.is_none());
+        // Catalog definition fields survive.
+        assert_eq!(outcome.model.name, installed.name);
+        assert_eq!(outcome.model.license.as_deref(), Some("Apache-2.0"));
+        assert_eq!(outcome.model.backend, Some(ModelBackend::Onnx));
+        assert_eq!(outcome.model.source_kind, ModelSourceKind::Catalog);
+
+        // Persisted row matches and history is intact.
+        let stored = db.get_model(model_id).expect("reload");
+        assert!(!stored.installed);
+        assert!(stored.model_path.is_none());
+        assert!(stored.sha256.is_none());
+        let run_after = db.get_run(&run.id).expect("run kept");
+        assert_eq!(run_after.model_id.as_deref(), Some(model_id));
+        let segment_after = db.get_segment(segment.id).expect("segment kept");
+        assert_eq!(segment_after.raw_text, "မင်္ဂလာပါ");
+
+        // Already-uninstalled rows are a successful no-op.
+        let again = uninstall_catalog_model(&db, model_id, work.path()).expect("no-op");
+        assert_eq!(again.freed_bytes, 0);
+        assert!(!again.model.installed);
+
+        // Re-registering the catalog keeps the uninstalled state.
+        register_catalog(&db).expect("re-register");
+        let after_register = db.get_model(model_id).expect("reload");
+        assert!(!after_register.installed);
+        assert!(after_register.model_path.is_none());
+    }
+
+    #[test]
+    fn uninstall_missing_directory_still_clears_state() {
+        let db = Database::open_in_memory().expect("open");
+        let work = TempWorkDir::new("athanscribe-uninstall-missing").expect("temp dir");
+        let model_id = "thura2/freococo-myanmar-asr-onnx";
+        let (_, directory) = seed_installed_model(&db, work.path(), model_id);
+        std::fs::remove_dir_all(&directory).expect("remove dir");
+
+        let outcome = uninstall_catalog_model(&db, model_id, work.path()).expect("uninstall");
+        assert_eq!(outcome.freed_bytes, 0);
+        assert!(!outcome.model.installed);
+        assert!(outcome.model.model_path.is_none());
+        assert!(!db.get_model(model_id).expect("stored").installed);
+    }
+
+    #[test]
+    fn uninstall_refuses_non_catalog_and_unsafe_paths() {
+        let db = Database::open_in_memory().expect("open");
+        register_catalog(&db).expect("register");
+        let work = TempWorkDir::new("athanscribe-uninstall-safety").expect("temp dir");
+        let models_dir = work.path().join("models");
+        std::fs::create_dir_all(&models_dir).expect("models dir");
+
+        // Unknown model.
+        assert!(matches!(
+            uninstall_catalog_model(&db, "no-such-model", &models_dir),
+            Err(CoreError::NotFound(_))
+        ));
+
+        // Custom models cannot be uninstalled through the catalog path.
+        let local_file = work.path().join("mine.onnx");
+        std::fs::write(&local_file, b"weights").expect("file");
+        let custom = register_custom_model(
+            &db,
+            &CustomModelSpec {
+                name: "Mine".to_string(),
+                backend: ModelBackend::Onnx,
+                source_kind: ModelSourceKind::LocalFile,
+                model_path: local_file.to_string_lossy().to_string(),
+                vocab_path: None,
+                extra_args: None,
+                language: None,
+            },
+        )
+        .expect("custom");
+        let err = uninstall_catalog_model(&db, &custom.id, &models_dir)
+            .expect_err("custom refused");
+        assert!(matches!(err, CoreError::Model(message) if message.contains("custom")));
+        assert!(local_file.exists());
+
+        // Symlinked install directory is refused.
+        let model_id = "thura2/freococo-myanmar-asr-onnx";
+        let outside = work.path().join("outside");
+        std::fs::create_dir_all(&outside).expect("outside");
+        std::fs::write(outside.join("freococo.onnx"), b"weights").expect("outside file");
+        let entry = find_model(model_id).expect("entry");
+        let symlink_dir = model_install_dir(&models_dir, model_id);
+        std::os::unix::fs::symlink(&outside, &symlink_dir).expect("symlink");
+        let metadata = installed_metadata(
+            entry,
+            &outside.join("freococo.onnx"),
+            None,
+            "c".repeat(64),
+        );
+        db.save_model(&metadata).expect("save");
+        let err = uninstall_catalog_model(&db, model_id, &models_dir)
+            .expect_err("symlink refused");
+        assert!(matches!(err, CoreError::Model(message) if message.contains("symbolic link")));
+        assert!(outside.join("freococo.onnx").exists());
+        assert!(db.get_model(model_id).expect("row").installed);
+
+        // Recorded model_path outside the expected install folder is refused.
+        std::fs::remove_file(&symlink_dir).expect("remove symlink");
+        std::fs::create_dir_all(&symlink_dir).expect("target dir");
+        let elsewhere = models_dir.join("other-model");
+        std::fs::create_dir_all(&elsewhere).expect("other dir");
+        let other_file = elsewhere.join("weights.onnx");
+        std::fs::write(&other_file, b"other weights").expect("other file");
+        let metadata = installed_metadata(entry, &other_file, None, "d".repeat(64));
+        db.save_model(&metadata).expect("save");
+        let err = uninstall_catalog_model(&db, model_id, &models_dir)
+            .expect_err("outside path refused");
+        assert!(matches!(err, CoreError::Model(message) if message.contains("outside the expected install folder")));
+        assert!(other_file.exists());
+        assert!(db.get_model(model_id).expect("row").installed);
+    }
+
+    #[test]
+    fn directory_size_counts_regular_files_only() {
+        let work = TempWorkDir::new("athanscribe-dir-size").expect("temp dir");
+        let target = work.path().join("target");
+        std::fs::create_dir_all(target.join("nested")).expect("dirs");
+        std::fs::write(target.join("a.bin"), vec![0u8; 100]).expect("a");
+        std::fs::write(target.join("nested").join("b.bin"), vec![0u8; 50]).expect("b");
+        let outside = work.path().join("outside.bin");
+        std::fs::write(&outside, vec![0u8; 400]).expect("outside");
+        std::os::unix::fs::symlink(&outside, target.join("link.bin")).expect("symlink");
+        assert_eq!(directory_size_bytes(&target), 150);
+        assert_eq!(directory_size_bytes(&work.path().join("missing")), 0);
     }
 }

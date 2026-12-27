@@ -13,9 +13,11 @@ import type {
   JobTranscript,
   ModelDownloadFinishedPayload,
   ModelDownloadProgressPayload,
+  ModelInstallInfo,
   ModelMetadata,
   TranscriptSegment,
   TranscriptionJob,
+  UninstallResult,
 } from "./types";
 
 export const api = {
@@ -48,6 +50,9 @@ export const api = {
   registerCustomModel: (spec: CustomModelSpec) =>
     invoke<ModelMetadata>("register_custom_model", { spec }),
   removeCustomModel: (modelId: string) => invoke<boolean>("remove_custom_model", { modelId }),
+  getModelInstallInfo: (modelId: string) =>
+    invoke<ModelInstallInfo>("get_model_install_info", { modelId }),
+  uninstallModel: (modelId: string) => invoke<UninstallResult>("uninstall_model", { modelId }),
 
   // Audio probe & export
   probeAudioFile: (path: string) => invoke<AudioProbe>("probe_audio_file", { path }),

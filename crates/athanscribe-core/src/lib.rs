@@ -42,9 +42,10 @@ pub use models::{
 };
 pub use models_manager::{
     CatalogFile, CatalogFileRole, CustomModelSpec, DownloadProgress, DownloadProgressCallback,
-    InstalledModel, ModelCatalogEntry, catalog, download_and_install, download_model, file_sha256,
-    find_model, install_model_from_reader, mark_model_installed, parse_extra_args,
-    register_catalog, register_custom_model, remove_custom_model, sha256_hex,
+    InstalledModel, ModelCatalogEntry, UninstallOutcome, catalog, directory_size_bytes,
+    download_and_install, download_model, file_sha256, find_model, install_model_from_reader,
+    mark_model_installed, model_install_dir, parse_extra_args, register_catalog,
+    register_custom_model, remove_custom_model, sha256_hex, uninstall_catalog_model,
     verify_installed_model,
 };
 pub use myanmar::{

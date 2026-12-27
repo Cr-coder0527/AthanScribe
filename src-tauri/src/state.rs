@@ -6,6 +6,135 @@ use athanscribe_core::{CancelToken, CoreError, Database, SIDECAR_SCRIPT, registe
 
 type CancelMap = Arc<Mutex<HashMap<String, CancelToken>>>;
 
+#[derive(Debug, Default)]
+struct ModelLockState {
+    jobs: usize,
+    download: bool,
+    uninstall: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReservationKind {
+    Job,
+    Download,
+    Uninstall,
+}
+
+/// Per-model operation reservations shared by job start, download start and
+/// uninstall/removal. Jobs take a shared (ref-counted) lock; downloads and
+/// uninstalls need exclusive access.
+#[derive(Debug, Default)]
+pub struct ModelOps {
+    ops: Mutex<HashMap<String, ModelLockState>>,
+}
+
+impl ModelOps {
+    fn busy_reason_for(entry: &ModelLockState) -> Option<String> {
+        if entry.uninstall {
+            Some("it is being uninstalled".to_string())
+        } else if entry.download {
+            Some("a download is in progress".to_string())
+        } else if entry.jobs > 0 {
+            Some("a transcription job is using this model".to_string())
+        } else {
+            None
+        }
+    }
+
+    /// Human-readable reason the model cannot be exclusively operated on, if any.
+    pub fn busy_reason(&self, model_id: &str) -> Option<String> {
+        let map = self.ops.lock().ok()?;
+        map.get(model_id).and_then(Self::busy_reason_for)
+    }
+
+    /// Take a shared lock for a transcription job using `model_id`.
+    pub fn acquire_job(self: &Arc<Self>, model_id: &str) -> Result<ModelReservation, String> {
+        let mut map = self
+            .ops
+            .lock()
+            .map_err(|_| "model operation lock poisoned".to_string())?;
+        let entry = map.entry(model_id.to_string()).or_default();
+        if entry.download || entry.uninstall {
+            let reason = Self::busy_reason_for(entry)
+                .unwrap_or_else(|| "it is busy".to_string());
+            return Err(format!("model is busy: {reason}"));
+        }
+        entry.jobs += 1;
+        Ok(ModelReservation {
+            ops: Arc::clone(self),
+            model_id: model_id.to_string(),
+            kind: ReservationKind::Job,
+        })
+    }
+
+    /// Take an exclusive lock for downloading `model_id`.
+    pub fn acquire_download(self: &Arc<Self>, model_id: &str) -> Result<ModelReservation, String> {
+        let mut map = self
+            .ops
+            .lock()
+            .map_err(|_| "model operation lock poisoned".to_string())?;
+        let entry = map.entry(model_id.to_string()).or_default();
+        if let Some(reason) = Self::busy_reason_for(entry) {
+            return Err(format!("model is busy: {reason}"));
+        }
+        entry.download = true;
+        Ok(ModelReservation {
+            ops: Arc::clone(self),
+            model_id: model_id.to_string(),
+            kind: ReservationKind::Download,
+        })
+    }
+
+    /// Take an exclusive lock for uninstalling/removing `model_id`.
+    pub fn acquire_uninstall(self: &Arc<Self>, model_id: &str) -> Result<ModelReservation, String> {
+        let mut map = self
+            .ops
+            .lock()
+            .map_err(|_| "model operation lock poisoned".to_string())?;
+        let entry = map.entry(model_id.to_string()).or_default();
+        if let Some(reason) = Self::busy_reason_for(entry) {
+            return Err(format!("model is busy: {reason}"));
+        }
+        entry.uninstall = true;
+        Ok(ModelReservation {
+            ops: Arc::clone(self),
+            model_id: model_id.to_string(),
+            kind: ReservationKind::Uninstall,
+        })
+    }
+
+    fn release(&self, model_id: &str, kind: ReservationKind) {
+        let Ok(mut map) = self.ops.lock() else {
+            return;
+        };
+        let Some(entry) = map.get_mut(model_id) else {
+            return;
+        };
+        match kind {
+            ReservationKind::Job => entry.jobs = entry.jobs.saturating_sub(1),
+            ReservationKind::Download => entry.download = false,
+            ReservationKind::Uninstall => entry.uninstall = false,
+        }
+        if entry.jobs == 0 && !entry.download && !entry.uninstall {
+            map.remove(model_id);
+        }
+    }
+}
+
+/// RAII guard releasing a per-model reservation when dropped.
+#[derive(Debug)]
+pub struct ModelReservation {
+    ops: Arc<ModelOps>,
+    model_id: String,
+    kind: ReservationKind,
+}
+
+impl Drop for ModelReservation {
+    fn drop(&mut self) {
+        self.ops.release(&self.model_id, self.kind);
+    }
+}
+
 /// Shared application state managed by Tauri.
 pub struct AppState {
     /// Primary database connection used by synchronous IPC commands.
@@ -22,6 +151,8 @@ pub struct AppState {
     pub job_cancels: CancelMap,
     /// Cancel tokens for running model downloads, keyed by model id.
     pub download_cancels: CancelMap,
+    /// Per-model operation reservations (shared job locks vs exclusive ops).
+    pub model_ops: Arc<ModelOps>,
 }
 
 impl AppState {
@@ -53,6 +184,7 @@ impl AppState {
             sidecar_script,
             job_cancels: Arc::new(Mutex::new(HashMap::new())),
             download_cancels: Arc::new(Mutex::new(HashMap::new())),
+            model_ops: Arc::new(ModelOps::default()),
         })
     }
 
@@ -115,5 +247,71 @@ impl AppState {
             }
             None => false,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn jobs_share_a_model_while_downloads_and_uninstall_are_exclusive() {
+        let ops = Arc::new(ModelOps::default());
+
+        // Two concurrent jobs on the same model are allowed.
+        let job1 = ops.acquire_job("model-a").expect("job1");
+        let job2 = ops.acquire_job("model-a").expect("job2");
+        assert_eq!(
+            ops.busy_reason("model-a").as_deref(),
+            Some("a transcription job is using this model")
+        );
+
+        // Downloads and uninstalls are blocked while jobs run.
+        let err = ops.acquire_download("model-a").expect_err("blocked");
+        assert!(err.contains("model is busy"), "{err}");
+        let err = ops.acquire_uninstall("model-a").expect_err("blocked");
+        assert!(err.contains("model is busy"), "{err}");
+
+        // Other models are unaffected.
+        let download_b = ops.acquire_download("model-b").expect("model-b");
+        assert_eq!(
+            ops.busy_reason("model-b").as_deref(),
+            Some("a download is in progress")
+        );
+
+        // Releasing one job keeps the model busy until the last job ends.
+        drop(job1);
+        assert!(ops.busy_reason("model-a").is_some());
+        drop(job2);
+        assert!(ops.busy_reason("model-a").is_none());
+
+        // Download takes exclusive access; a second download and jobs are rejected.
+        let download = ops.acquire_download("model-a").expect("download");
+        assert_eq!(
+            ops.busy_reason("model-a").as_deref(),
+            Some("a download is in progress")
+        );
+        let err = ops.acquire_download("model-a").expect_err("second download busy");
+        assert!(err.contains("model is busy"), "{err}");
+        assert!(ops.acquire_job("model-a").is_err());
+        assert!(ops.acquire_uninstall("model-a").is_err());
+        drop(download);
+
+        // Uninstall is exclusive too.
+        let uninstall = ops.acquire_uninstall("model-a").expect("uninstall");
+        assert_eq!(
+            ops.busy_reason("model-a").as_deref(),
+            Some("it is being uninstalled")
+        );
+        assert!(ops.acquire_uninstall("model-a").is_err());
+        assert!(ops.acquire_download("model-a").is_err());
+        assert!(ops.acquire_job("model-a").is_err());
+        drop(uninstall);
+        drop(download_b);
+        assert!(ops.busy_reason("model-a").is_none());
+        assert!(ops.busy_reason("model-b").is_none());
+
+        // After release, jobs can start again.
+        let _job_again = ops.acquire_job("model-a").expect("job after release");
     }
 }

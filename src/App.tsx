@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 
-import { api, errorMessage } from "./api";
+import { api, errorMessage, formatBytes } from "./api";
 import logo from "./assets/logo.png";
 import AudioDropzone from "./components/AudioDropzone";
 import ExportModal from "./components/ExportModal";
@@ -15,6 +15,7 @@ import type {
   CustomModelSpec,
   DownloadProgress,
   JobTranscript,
+  ModelActionResult,
   ModelMetadata,
   PipelineStage,
   ProgressEvent,
@@ -45,6 +46,9 @@ export default function App() {
 
   const [activeJobId, setActiveJobId] = useState<string | null>(null);
   const [jobProgress, setJobProgress] = useState<Record<string, ProgressEvent>>({});
+  // Jobs started from this UI that use an installed model, keyed by job id.
+  const [activeModelJobs, setActiveModelJobs] = useState<Record<string, string>>({});
+  const finishedJobIdsRef = useRef<Set<string>>(new Set());
 
   const [downloadProgress, setDownloadProgress] = useState<Record<string, DownloadProgress>>({});
   const [downloading, setDownloading] = useState<Record<string, boolean>>({});
@@ -130,6 +134,13 @@ export default function App() {
             if (!isTerminal(stage)) return;
 
             setActiveJobId((current) => (current === payload.job_id ? null : current));
+            finishedJobIdsRef.current.add(payload.job_id);
+            setActiveModelJobs((prev) => {
+              if (!(payload.job_id in prev)) return prev;
+              const next = { ...prev };
+              delete next[payload.job_id];
+              return next;
+            });
             void refreshJobs();
             if (stage === "failed") {
               notify("error", `Transcription failed: ${payload.event.message ?? "unknown error"}`);
@@ -213,6 +224,9 @@ export default function App() {
       const modelId = modelChoice === "mock" ? null : modelChoice;
       const job = await api.createAndStartJob(audioPath, modelId);
       setActiveJobId(job.id);
+      if (modelId && !finishedJobIdsRef.current.has(job.id)) {
+        setActiveModelJobs((prev) => ({ ...prev, [job.id]: modelId }));
+      }
       setSelectedJobId(job.id);
       setTranscript(null);
       setJobProgress((prev) => ({
@@ -270,13 +284,39 @@ export default function App() {
     }
   };
 
-  const handleRemoveCustomModel = async (modelId: string) => {
+  const handleRemoveCustomModel = async (modelId: string): Promise<ModelActionResult> => {
     try {
-      await api.removeCustomModel(modelId);
+      const removed = await api.removeCustomModel(modelId);
+      if (!removed) {
+        const message = "Model was not found in the database.";
+        notify("error", message);
+        return { ok: false, error: message };
+      }
       notify("success", "Custom model removed.");
       await refreshModels();
+      setModelChoice((current) => (current === modelId ? "mock" : current));
+      return { ok: true };
     } catch (error) {
-      notify("error", `Could not remove custom model: ${errorMessage(error)}`);
+      const message = errorMessage(error);
+      notify("error", `Could not remove custom model: ${message}`);
+      return { ok: false, error: message };
+    }
+  };
+
+  const handleUninstallModel = async (modelId: string): Promise<ModelActionResult> => {
+    try {
+      const result = await api.uninstallModel(modelId);
+      notify(
+        "success",
+        `Uninstalled ${result.model.name} (freed ${formatBytes(result.freed_bytes)}).`,
+      );
+      await refreshModels();
+      setModelChoice((current) => (current === modelId ? "mock" : current));
+      return { ok: true };
+    } catch (error) {
+      const message = errorMessage(error);
+      notify("error", `Could not uninstall model: ${message}`);
+      return { ok: false, error: message };
     }
   };
 
@@ -314,6 +354,7 @@ export default function App() {
       : null;
 
   const installedModels = models.filter((model) => model.installed).length;
+  const activeModelIds = Object.values(activeModelJobs);
 
   return (
     <div className="shell">
@@ -427,7 +468,9 @@ export default function App() {
             onCancel={(modelId) => void handleCancelDownload(modelId)}
             onRefresh={handleRefreshModels}
             onRegisterCustom={handleRegisterCustomModel}
-            onRemoveCustom={(modelId) => void handleRemoveCustomModel(modelId)}
+            onRemoveCustom={handleRemoveCustomModel}
+            onUninstall={handleUninstallModel}
+            activeModelIds={activeModelIds}
             notify={notify}
           />
         )}

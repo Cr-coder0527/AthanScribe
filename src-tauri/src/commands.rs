@@ -7,10 +7,11 @@ use athanscribe_core::{
     ExportMetadata, ExportOptions, JobStatus, MockTranscriber, ModelBackend, ModelMetadata,
     ModelSourceKind, OnnxCtcTranscriber, PipelineConfig, PipelineStage, ProgressEvent, ProgressSink,
     PythonSidecarTranscriber, RunStatus, Transcriber, TranscriptSegment, TranscriptionJob,
-    TranscriptionRun, convert_text, detect_encoding, download_and_install, export_to_file,
-    find_model, now_ms, parse_extra_args, probe_audio,
-    register_custom_model as register_custom_model_core, remove_custom_model as remove_custom_model_core,
-    run_pipeline, verify_installed_model,
+    TranscriptionRun, convert_text, detect_encoding, directory_size_bytes, download_and_install,
+    export_to_file, find_model, model_install_dir, now_ms, parse_extra_args, probe_audio,
+    register_custom_model as register_custom_model_core,
+    remove_custom_model as remove_custom_model_core, run_pipeline, uninstall_catalog_model,
+    verify_installed_model,
 };
 use serde::Serialize;
 
@@ -85,6 +86,27 @@ pub struct JobTranscript {
     pub segments: Vec<TranscriptSegment>,
 }
 
+/// Install state shown by the Models tab confirmation dialogs.
+#[derive(Debug, Clone, Serialize)]
+pub struct ModelInstallInfo {
+    pub installed: bool,
+    /// True when uninstalling deletes app-owned files (catalog downloads).
+    pub deletable: bool,
+    /// Install directory (catalog) or informational model path (custom).
+    pub directory: Option<String>,
+    /// Actual bytes on disk for catalog installs; 0 when nothing is deleted.
+    pub disk_bytes: u64,
+    pub in_use: bool,
+    pub busy_reason: Option<String>,
+}
+
+/// Result of uninstalling a catalog model's downloaded files.
+#[derive(Debug, Clone, Serialize)]
+pub struct UninstallResult {
+    pub model: ModelMetadata,
+    pub freed_bytes: u64,
+}
+
 #[tauri::command]
 pub fn app_info() -> AppInfo {
     AppInfo {
@@ -109,6 +131,13 @@ pub fn create_and_start_job(
     source_path: String,
     model_id: Option<String>,
 ) -> Result<TranscriptionJob, String> {
+    // Shared per-model reservation; rejects starting while the model is being
+    // downloaded or uninstalled, before any job/run rows are created.
+    let model_reservation = match model_id.as_deref() {
+        Some(id) => Some(state.model_ops.acquire_job(id)?),
+        None => None,
+    };
+
     let job = state.db_op(|db| db.create_job(&source_path))?;
     let run = state.db_op(|db| db.create_run(&job.id, model_id.as_deref()))?;
 
@@ -123,6 +152,7 @@ pub fn create_and_start_job(
     let run_id = run.id.clone();
 
     spawn_task(move || async move {
+        let reservation = model_reservation;
         run_job_task(
             app,
             db_path,
@@ -138,6 +168,7 @@ pub fn create_and_start_job(
         if let Ok(mut map) = cancels.lock() {
             map.remove(&job_id);
         }
+        drop(reservation);
     });
 
     Ok(job)
@@ -409,7 +440,82 @@ pub fn remove_custom_model(
     state: tauri::State<'_, AppState>,
     model_id: String,
 ) -> Result<bool, String> {
+    let _reservation = state.model_ops.acquire_uninstall(&model_id)?;
     state.db_op(|db| remove_custom_model_core(db, &model_id))
+}
+
+#[tauri::command]
+pub async fn get_model_install_info(
+    state: tauri::State<'_, AppState>,
+    model_id: String,
+) -> Result<ModelInstallInfo, String> {
+    let model = state.db_op(|db| db.get_model(&model_id))?;
+    let busy_reason = state.model_ops.busy_reason(&model_id);
+    let in_use = busy_reason.is_some();
+
+    let info = match model.source_kind {
+        ModelSourceKind::Catalog => {
+            if !model.installed {
+                ModelInstallInfo {
+                    installed: false,
+                    deletable: false,
+                    directory: None,
+                    disk_bytes: 0,
+                    in_use,
+                    busy_reason,
+                }
+            } else {
+                let directory = model_install_dir(&state.models_dir, &model_id);
+                let directory_for_size = directory.clone();
+                let disk_bytes = tokio::task::spawn_blocking(move || {
+                    directory_size_bytes(&directory_for_size)
+                })
+                .await
+                .map_err(|err| format!("failed to measure model directory: {err}"))?;
+                ModelInstallInfo {
+                    installed: true,
+                    deletable: true,
+                    directory: Some(directory.to_string_lossy().to_string()),
+                    disk_bytes,
+                    in_use,
+                    busy_reason,
+                }
+            }
+        }
+        _ => ModelInstallInfo {
+            installed: model.installed,
+            deletable: false,
+            directory: model.model_path.clone(),
+            disk_bytes: 0,
+            in_use,
+            busy_reason,
+        },
+    };
+    Ok(info)
+}
+
+#[tauri::command]
+pub async fn uninstall_model(
+    state: tauri::State<'_, AppState>,
+    model_id: String,
+) -> Result<UninstallResult, String> {
+    let reservation = state.model_ops.acquire_uninstall(&model_id)?;
+    let db_path = state.db_path.clone();
+    let models_dir = state.models_dir.clone();
+    let id = model_id.clone();
+
+    let outcome = tokio::task::spawn_blocking(move || -> Result<athanscribe_core::UninstallOutcome, String> {
+        let db = Database::open(&db_path).map_err(|err| err.to_string())?;
+        uninstall_catalog_model(&db, &id, &models_dir).map_err(|err| err.to_string())
+    })
+    .await
+    .map_err(|err| format!("uninstall task failed: {err}"))??;
+
+    drop(reservation);
+    Ok(UninstallResult {
+        model: outcome.model,
+        freed_bytes: outcome.freed_bytes,
+    })
 }
 
 #[tauri::command]
@@ -424,6 +530,8 @@ pub fn download_model(
         .cloned()
         .ok_or_else(|| format!("unknown model `{model_id}`"))?;
 
+    // Single-flight: rejects while a download/uninstall runs or a job uses it.
+    let reservation = state.model_ops.acquire_download(&model_id)?;
     let token = state.register_download_cancel(&model_id);
     let db_path = state.db_path.clone();
     let models_dir = state.models_dir.clone();
@@ -431,6 +539,7 @@ pub fn download_model(
     let id = model_id.clone();
 
     spawn_task(move || async move {
+        let reservation = reservation;
         let result: Result<ModelMetadata, String> = async {
             let db = Database::open(&db_path).map_err(|err| err.to_string())?;
             let app_for_progress = app.clone();
@@ -471,6 +580,7 @@ pub fn download_model(
         if let Ok(mut map) = cancels.lock() {
             map.remove(&id);
         }
+        drop(reservation);
     });
 
     Ok(())
