@@ -12,3 +12,7 @@ src-tauri/gen/
 *.gguf
 *.onnx
 *.bin
+
+# Python
+__pycache__/
+*.pyc

@@ -193,6 +193,10 @@ def transcribe_gguf(args):
 
 
 def main():
+    # Always emit UTF-8 JSON regardless of the platform's default locale
+    # (important on Windows consoles and minimal Linux runners).
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8")
     args = parse_args()
     if not os.path.isfile(args.audio):
         fail(f"Audio chunk not found: {args.audio}")

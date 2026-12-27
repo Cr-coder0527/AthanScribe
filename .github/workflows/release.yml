@@ -41,7 +41,9 @@ jobs:
     runs-on: ${{ matrix.platform }}
 
     steps:
-      - uses: actions/checkout@v4
+      # SHA-256 object-format repository: checkout v6+ (v7 used here) inits
+      # the repo with --object-format=sha256; v4 fails fetching the commit.
+      - uses: actions/checkout@v7
 
       - name: Install Linux system dependencies (Tauri v2)
         if: matrix.platform == 'ubuntu-22.04'
@@ -50,9 +52,9 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             build-essential curl wget file libssl-dev libgtk-3-dev \
             libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev \
-            patchelf libxdo-dev
+            patchelf libxdo-dev pkg-config
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: 22
           cache: npm
