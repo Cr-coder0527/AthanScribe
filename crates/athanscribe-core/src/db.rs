@@ -66,6 +66,7 @@ CREATE TABLE IF NOT EXISTS segments (
     end_ms      INTEGER NOT NULL,
     raw_text    TEXT NOT NULL,
     edited_text TEXT,
+    speaker     TEXT,
     created_at  INTEGER NOT NULL,
     updated_at  INTEGER NOT NULL,
     CHECK (start_ms >= 0 AND end_ms >= start_ms)
@@ -109,9 +110,30 @@ impl Database {
         Ok(db)
     }
 
-    /// Apply the embedded schema (idempotent).
+    /// Apply the embedded schema (idempotent) and any column migrations.
     pub fn initialize(&self) -> Result<()> {
         self.conn.execute_batch(SCHEMA_SQL)?;
+        self.ensure_speaker_column()?;
+        Ok(())
+    }
+
+    /// Older database files predate the `speaker` column on segments.
+    fn ensure_speaker_column(&self) -> Result<()> {
+        let mut has_speaker = false;
+        {
+            let mut stmt = self.conn.prepare("PRAGMA table_info(segments)")?;
+            let rows = stmt.query_map([], |row| row.get::<_, String>(1))?;
+            for name in rows {
+                if name? == "speaker" {
+                    has_speaker = true;
+                    break;
+                }
+            }
+        }
+        if !has_speaker {
+            self.conn
+                .execute_batch("ALTER TABLE segments ADD COLUMN speaker TEXT;")?;
+        }
         Ok(())
     }
 
@@ -476,6 +498,7 @@ impl Database {
             end_ms,
             raw_text: raw_text.to_string(),
             edited_text: None,
+            speaker: None,
             created_at: now,
             updated_at: now,
         })
@@ -487,7 +510,7 @@ impl Database {
             .conn
             .query_row(
                 "SELECT id, run_id, chunk_id, chunk_index, start_ms, end_ms,
-                        raw_text, edited_text, created_at, updated_at
+                        raw_text, edited_text, speaker, created_at, updated_at
                  FROM segments WHERE id = ?1",
                 params![id],
                 row_to_segment,
@@ -512,11 +535,27 @@ impl Database {
         self.get_segment(segment_id)
     }
 
+    /// Set or clear a segment's speaker label.
+    pub fn update_segment_speaker(
+        &self,
+        segment_id: i64,
+        speaker: Option<&str>,
+    ) -> Result<TranscriptSegment> {
+        let updated = self.conn.execute(
+            "UPDATE segments SET speaker = ?2, updated_at = ?3 WHERE id = ?1",
+            params![segment_id, speaker, now_ms()],
+        )?;
+        if updated == 0 {
+            return Err(CoreError::NotFound(format!("segment `{segment_id}`")));
+        }
+        self.get_segment(segment_id)
+    }
+
     /// List a run's segments in transcript order (chunk index, then start time).
     pub fn list_segments(&self, run_id: &str) -> Result<Vec<TranscriptSegment>> {
         let mut stmt = self.conn.prepare(
             "SELECT id, run_id, chunk_id, chunk_index, start_ms, end_ms,
-                    raw_text, edited_text, created_at, updated_at
+                    raw_text, edited_text, speaker, created_at, updated_at
              FROM segments WHERE run_id = ?1 ORDER BY chunk_index, start_ms, id",
         )?;
         let rows = stmt.query_map(params![run_id], row_to_segment)?;
@@ -584,8 +623,9 @@ fn row_to_segment(row: &Row<'_>) -> rusqlite::Result<TranscriptSegment> {
         end_ms: row.get(5)?,
         raw_text: row.get(6)?,
         edited_text: row.get(7)?,
-        created_at: row.get(8)?,
-        updated_at: row.get(9)?,
+        speaker: row.get(8)?,
+        created_at: row.get(9)?,
+        updated_at: row.get(10)?,
     })
 }
 
@@ -735,7 +775,11 @@ mod tests {
 
         let runs = db.list_runs(&job.id).expect("list runs");
         assert_eq!(runs.len(), 2);
-        assert_eq!(runs[0].model_id.as_deref(), Some(model_a.id.as_str()));
+        // Runs created in the same millisecond tie-break on their random ids,
+        // so assert membership rather than a fixed order.
+        let model_ids: Vec<&str> = runs.iter().filter_map(|r| r.model_id.as_deref()).collect();
+        assert!(model_ids.contains(&model_a.id.as_str()));
+        assert!(model_ids.contains(&model_b.id.as_str()));
         assert_eq!(
             db.get_run(&run_a.id).expect("get run").status,
             RunStatus::Running
@@ -792,6 +836,38 @@ mod tests {
 
         assert!(matches!(
             db.update_segment_edited_text(9_999, Some("x")),
+            Err(CoreError::NotFound(_))
+        ));
+    }
+
+    #[test]
+    fn speaker_label_can_be_set_and_preserves_raw_text() {
+        let db = Database::open_in_memory().expect("open");
+        let job = db.create_job("/audio/khutba.mp3").expect("job");
+        let run = db.create_run(&job.id, None).expect("run");
+        let segment = db
+            .insert_segment(&run.id, None, 0, 0, 60_000, "မင်္ဂလာပါ")
+            .expect("segment");
+        assert!(segment.speaker.is_none());
+
+        let updated = db
+            .update_segment_speaker(segment.id, Some("Speaker 1"))
+            .expect("speaker");
+        assert_eq!(updated.speaker.as_deref(), Some("Speaker 1"));
+        assert_eq!(updated.raw_text, "မင်္ဂလာပါ");
+        assert_eq!(
+            db.list_segments(&run.id).expect("list")[0]
+                .speaker
+                .as_deref(),
+            Some("Speaker 1")
+        );
+
+        let cleared = db
+            .update_segment_speaker(segment.id, None)
+            .expect("clear speaker");
+        assert!(cleared.speaker.is_none());
+        assert!(matches!(
+            db.update_segment_speaker(9_999, Some("x")),
             Err(CoreError::NotFound(_))
         ));
     }

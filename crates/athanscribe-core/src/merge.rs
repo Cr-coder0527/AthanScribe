@@ -328,6 +328,7 @@ mod tests {
             end_ms,
             raw_text: raw.to_string(),
             edited_text: None,
+            speaker: None,
             created_at: 0,
             updated_at: 0,
         };

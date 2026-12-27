@@ -233,6 +233,7 @@ pub struct TranscriptSegment {
     pub end_ms: i64,
     pub raw_text: String,
     pub edited_text: Option<String>,
+    pub speaker: Option<String>,
     pub created_at: i64,
     pub updated_at: i64,
 }
@@ -324,6 +325,7 @@ mod tests {
             end_ms: 1000,
             raw_text: "raw".to_string(),
             edited_text: None,
+            speaker: None,
             created_at: 0,
             updated_at: 0,
         };
