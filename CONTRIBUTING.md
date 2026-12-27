@@ -1,0 +1,88 @@
+# Contributing to AthanScribe
+
+Thanks for helping build Burmese speech-to-text tooling. This guide covers what
+you need to run the project, how to verify a change, and the rules that keep
+the codebase and model catalog healthy.
+
+## Prerequisites
+
+- **Rust** with edition 2024 support (Rust 1.85 or newer) and Cargo
+- **Node.js 20+** (22 recommended) and npm
+- **ffmpeg / ffprobe** on `PATH` — used by `athanscribe-core` for audio probing
+  and transcoding to 16 kHz mono PCM WAV (`brew install ffmpeg`, your Linux
+  package manager, or ffmpeg.org)
+- **Tauri v2 OS dependencies**
+  - macOS: Xcode Command Line Tools
+  - Linux: `libwebkit2gtk-4.1-dev`, `libgtk-3-dev`, `libayatana-appindicator3-dev`,
+    `librsvg2-dev`, `patchelf`, `libssl-dev`, `libxdo-dev`, `build-essential`
+  - Windows: WebView2 (preinstalled on Windows 10/11) and the MSVC toolchain
+- **Python 3.10+** (optional) — only needed when testing the Python sidecar
+  adapter (`crates/athanscribe-core/sidecar/athanscribe_sidecar.py`) and its
+  backends
+
+## Repository layout
+
+| Path | What lives there |
+| --- | --- |
+| `crates/athanscribe-core` | Shared library: models, SQLite persistence, audio preprocessing, Myanmar Unicode/Zawgyi handling, chunk merging, ASR trait/adapters, model catalog/downloader, exporters, pipeline |
+| `crates/athanscribe-cli` | Small CLI (`probe <audio-file>`) |
+| `src-tauri` | Tauri v2 desktop shell and typed IPC commands |
+| `src` | React + TypeScript frontend (Vite) |
+
+## Local verification
+
+Run these before opening a pull request:
+
+```sh
+cargo check --workspace        # type-check every Rust crate
+cargo test -p athanscribe-core # core unit/integration tests
+npm ci && npm run build        # TypeScript check + Vite production build
+```
+
+ffmpeg-dependent tests skip themselves when `ffprobe`/`ffmpeg` are missing and
+Python-dependent sidecar checks skip when `python3` is missing, so install the
+prerequisites above to exercise the full suite.
+
+## Engineering rules
+
+- **No `unwrap()`, `expect()` or `panic!` in library code.** Return explicit,
+  actionable `CoreError` variants instead (tests may use them freely).
+- **Never overwrite `raw_text`.** Model output is stored verbatim in
+  `raw_text`; user corrections live in `edited_text` and are applied only via
+  `update_segment_text` / `update_segment_edited_text`.
+- **Canonical storage is Myanmar Unicode.** Zawgyi exists only as a display
+  and export toggle (`convert_text`, `convert_myanmar_text`); never store Zawgyi
+  in the database.
+- **No model weights in Git.** `.gguf`, `.onnx`, `.bin` files are ignored; the
+  downloader fetches them at runtime.
+- Keep new dependencies minimal and justified; the core crate must stay free of
+  mandatory heavy ML runtimes.
+- Match the existing formatting and error-message style; run `cargo fmt` and
+  `cargo clippy --workspace` when you touch Rust code.
+
+## Model catalog rules
+
+Changes to `crates/athanscribe-core/src/models_manager.rs` must keep the
+catalog trustworthy:
+
+- Verify the upstream **download URL**, **size** and **SHA-256** against the
+  actual release; record a checksum whenever upstream publishes one.
+- Record the **exact license** string from upstream (for example
+  `CC BY-NC 4.0` or `Apache-2.0`) and make the non-commercial flag explicit
+  where it applies.
+- Evaluate Burmese accuracy with **CER** (character error rate) on a
+  representative Burmese test set before recommending a model, and note the
+  tier (fast / balanced / high accuracy) honestly.
+- Mark placeholder URLs or sizes clearly in the docs and in the model
+  description.
+
+## Reporting bugs
+
+When filing an issue, include:
+
+- OS and architecture (for example macOS 15 arm64, Windows 11 x64, Ubuntu 22.04)
+- AthanScribe version or commit hash (shown in the app header, or `git rev-parse HEAD`)
+- Audio format and duration (container/codec, sample rate, channels, length)
+- The full error message or log output shown by the app
+- Whether ffmpeg/ffprobe and `python3` are installed and on `PATH`, and which
+  transcription engine (MockTranscriber or an installed model) you selected

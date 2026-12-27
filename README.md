@@ -111,3 +111,20 @@ Packaging assumptions and follow-ups:
 - **Python sidecar**: the released app ships the script but not Python or the
   ML packages; local model inference requires the user's environment described
   above.
+
+## License
+
+Copyright (C) 2026 Nay Lin Tun.
+
+AthanScribe's source code is licensed under the **GNU Affero General Public
+License v3.0 or later (`AGPL-3.0-or-later`)** — see [LICENSE](LICENSE). The
+AGPL's network-use clause requires modified versions and network-hosted forks
+(including proprietary hosted versions) to publish their source code under the
+same license, which prevents closed-source forks and proprietary hosted
+versions.
+
+Downloaded ASR model weights are **not** covered by the AGPL: they remain
+governed separately by their own upstream licenses (for example `CC BY-NC 4.0`
+for the OmniASR GGUF and SeamlessM4T v2 tiers, and `Apache-2.0` for the Whisper
+fine-tune). Review those terms before use, redistribution or commercial
+deployment.
